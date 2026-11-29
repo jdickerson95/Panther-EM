@@ -1,1 +1,1 @@
-Figures for pull requests (whitening edge taper). Not code.
+Figures for pull requests (whitening edge taper; refine statistics under local whitening). Not code.
