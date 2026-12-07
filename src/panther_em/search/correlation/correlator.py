@@ -269,6 +269,8 @@ class Correlator:
                     mean, variance = moments_to_stats(s1, s2, n_all)
                     loop.stats.set_external_moments(mean, variance, block.n_valid)
                 loop.run(block.operands, block.n_valid)
+                while loop.stats.needs_rerun():  # an emitting buffer overflowed (grown)
+                    loop.run(block.operands, block.n_valid)
                 start, n_valid = block.col_range[0], block.n_valid
                 loop.stats.finalize_into(targets, start, n_valid)
                 if progress is not None:

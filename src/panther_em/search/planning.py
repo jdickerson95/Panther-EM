@@ -249,11 +249,9 @@ def plan_memory(
         n_virtual=provisional.n_virtual,
         device=device.device,
     )
+    # an emitting pass takes the fused kernel's emitting variant where it applies
     fused = bool(
-        tuning.use_fused_kernel
-        and device.fused_kernel
-        and fused_stats_supported(probe)
-        and not emission_active()  # entries need the reference reduction
+        tuning.use_fused_kernel and device.fused_kernel and fused_stats_supported(probe)
     )
 
     elem = torch.empty((), dtype=engine.spectrum_dtype).element_size()

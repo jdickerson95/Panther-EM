@@ -19,6 +19,12 @@ Two implementations of one interface:
 * :class:`TorchBlockStats` -- the reference, on any device and shape: an explicit
   ``torch.fft.irfft``, the moments from Parseval and an argmax per batch.
 
+Inside :func:`emit_entries` they become :class:`FusedEmittingBlockStats` (the fused
+kernel appends every correlation above the pixel's floor to a device-side
+:class:`EntryBuffer`; graph-capturable, one host sync per block) and
+:class:`EmittingBlockStats` (the reference: the correlogram is materialised and
+compared per batch).
+
 Both reverse the psi axis of the argmax (the correlogram is ``irfft(C)``, not
 ``irfft(conj C)``) and report the hypothesis as the batch's virtual offset plus its
 index within the batch.
@@ -233,6 +239,14 @@ class BlockStats(ABC):
         """Set the evaluation count after a CUDA-graph replay (no Python ran)."""
         self.n_evaluated = int(n_evaluated)
 
+    def needs_rerun(self) -> bool:
+        """After a block's loop: whether it lost output and must run again.
+
+        Only an emitting reduction whose entry buffer overflowed says so; it has then
+        grown the buffer, and the rerun (which starts with :meth:`clear`) is exact.
+        """
+        return False
+
     @torch.no_grad()
     def finalize_into(
         self, outs: Mapping[str, torch.Tensor], start: int, n_valid: int
@@ -413,7 +427,7 @@ _EMIT: EmittedEntries | None = None
 
 
 def emission_active() -> bool:
-    """Whether passes planned now must emit entries (and so skip the fused kernel)."""
+    """Whether passes planned now must emit entries."""
     return _EMIT is not None
 
 
@@ -429,8 +443,10 @@ def emit_entries(
     """Collect every correlation with per-pixel z >= ``z_cut`` from the passes run
     inside the context (the correlation table of a 2DTM search).
 
-    Passes planned inside the context take the reference reduction (planning drops
-    the fused kernel while emission is active, and emitting loops are cached apart).
+    Passes planned inside the context reduce on the fused kernel where it applies
+    (:class:`FusedEmittingBlockStats`; the reference :class:`EmittingBlockStats`
+    otherwise, e.g. on CPU or with ``Tuning(use_fused_kernel=False)``); emitting
+    loops are cached apart from plain ones.
 
     ``normalize="stage"``: z over the pass's own hypotheses. Each batch keeps
     correlations above ``mean + (z_cut - margin) sd`` of the pixel's moments so far;
@@ -560,19 +576,242 @@ class EmittingBlockStats(TorchBlockStats):
             return
         row, virtual, psi, value = (torch.cat(c) for c in zip(*self.buffer))
         self.buffer.clear()
-        z = (value - mean[row]) / sd[row]
-        keep = (z >= self.sink.z_cut) & (row < n_valid)
-        if bool(keep.any()):
-            row = row[keep]
-            self.sink.add(
-                column=row + start + self.sink.column_offset,
-                virtual=virtual[keep],
-                psi=psi[keep],
-                value=value[keep],
-                z=z[keep],
-                mean=mean[row],
-                std=sd[row],
+        _add_entries(self.sink, row, virtual, psi, value, mean, sd, start, n_valid)
+
+
+def _add_entries(
+    sink: EmittedEntries,
+    row: torch.Tensor,
+    virtual: torch.Tensor,
+    psi: torch.Tensor,
+    value: torch.Tensor,
+    mean: torch.Tensor,
+    sd: torch.Tensor,
+    start: int,
+    n_valid: int,
+) -> None:
+    """Hand a block's candidate correlations to ``sink``.
+
+    Kept: those of valid rows (``row < n_valid``) with
+    ``z = (value - mean[row]) / sd[row] >= sink.z_cut``.
+    """
+    z = (value - mean[row]) / sd[row]
+    keep = (z >= sink.z_cut) & (row < n_valid)
+    if bool(keep.any()):
+        row = row[keep]
+        sink.add(
+            column=row + start + sink.column_offset,
+            virtual=virtual[keep],
+            psi=psi[keep],
+            value=value[keep],
+            z=z[keep],
+            mean=mean[row],
+            std=sd[row],
+        )
+
+
+class EntryBuffer:
+    """Device-side append buffer the emitting kernel writes records into.
+
+    ``state`` is the kernel's ``EmitSink``: int64 words ``[count, capacity, keys_ptr,
+    values_ptr]``. The kernel reads capacity and pointers when it runs, so
+    :meth:`grow` swaps in larger buffers without re-capturing a graph that holds
+    ``state``; :meth:`reset` (zeroing the counter) is a device op a graph captures.
+
+    Parameters
+    ----------
+    capacity : int
+        Records the buffers hold initially.
+    device : torch.device
+        A CUDA device.
+    """
+
+    def __init__(self, capacity: int, device: torch.device) -> None:
+        self.device = torch.device(device)
+        self.state = torch.zeros(4, dtype=torch.int64, device=self.device)
+        self.keys = torch.empty(0, dtype=torch.int64, device=self.device)
+        self.values = torch.empty(0, dtype=torch.float32, device=self.device)
+        self._allocate(int(capacity))
+
+    @property
+    def capacity(self) -> int:
+        """Records the buffers hold."""
+        return int(self.keys.numel())
+
+    def _allocate(self, capacity: int) -> None:
+        self.keys = torch.empty(capacity, dtype=torch.int64, device=self.device)
+        self.values = torch.empty(capacity, dtype=torch.float32, device=self.device)
+        words = torch.tensor(
+            [0, capacity, self.keys.data_ptr(), self.values.data_ptr()],
+            dtype=torch.int64,
+        )
+        self.state.copy_(words)  # host -> device, ordered on the current stream
+
+    def reset(self) -> None:
+        """Zero the record counter (in place; captured by a graph)."""
+        self.state[:1].zero_()
+
+    def count(self) -> int:
+        """Records the kernel asked to append since :meth:`reset` (host sync)."""
+        return int(self.state[0].item())
+
+    def grow(self, needed: int) -> None:
+        """Room for at least ``needed`` records (and some headroom).
+
+        Drops the contents. The device keeps using the old buffers until the work
+        queued on it before this call has run (the stream orders the swap).
+        """
+        capacity = self.capacity
+        while capacity < needed:
+            capacity *= 2
+        self._allocate(max(capacity, needed + needed // 2))
+
+    def records(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The first ``n`` records' ``(keys, values)`` (views)."""
+        return self.keys[:n], self.values[:n]
+
+
+class FusedEmittingBlockStats(LeanBlockStats):
+    """:class:`LeanBlockStats` whose kernel also emits entries.
+
+    Every correlation at or above the pixel's floor ``mean + z_cut * sd`` goes into an
+    :class:`EntryBuffer`. The floor comes from the block's exact moments
+    (:meth:`set_external_moments`, called before the block runs); the kernel compares in
+    registers and appends the rare hits through an atomic counter, so the block loop has
+    no host sync and is captured as a CUDA graph like the plain fused loop. After the
+    loop, :meth:`needs_rerun` reads the counter once (the block's one host sync) and
+    grows the buffer when it overflowed; :meth:`finalize_into` writes the maps (moments
+    from the external ones, as :class:`EmittingBlockStats`) and hands the records,
+    sorted by (row, hypothesis, psi), to the sink.
+
+    Parameters
+    ----------
+    capacity : int, optional
+        Initial records of the buffer (default: 32 per block row, at least 2**16).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_sub: int,
+        gemm_pixels: int,
+        n_psi: int,
+        device: torch.device,
+        sink: EmittedEntries,
+        capacity: int | None = None,
+    ) -> None:
+        super().__init__(
+            n_sub=n_sub, gemm_pixels=gemm_pixels, n_psi=n_psi, device=device
+        )
+        self._sink = sink
+        n = self.n_sub * self.gemm_pixels
+        self.ext_mean = torch.zeros(n, device=self.device, dtype=torch.float32)
+        self.ext_sd = torch.full((n,), float("inf"), device=self.device)
+        #: the per-row floor the kernel reads (+inf: the row never emits)
+        self.floor = torch.full((n,), float("inf"), device=self.device)
+        self.external_set = False
+        self.entries = EntryBuffer(
+            capacity if capacity is not None else max(2**16, 32 * n), self.device
+        )
+        self._n_records: int | None = None
+
+    @property
+    def sink(self) -> EmittedEntries:
+        """The active :func:`emit_entries` sink (the one at construction outside)."""
+        return _EMIT if _EMIT is not None else self._sink
+
+    def set_external_moments(
+        self, mean: torch.Tensor, variance: torch.Tensor, n_valid: int
+    ) -> None:
+        """Use these ``(n_valid,)`` moments for this block.
+
+        Written in place: a captured loop reads the floor buffer. Padding rows never
+        emit.
+        """
+        self.ext_mean.zero_()
+        self.ext_sd.fill_(float("inf"))
+        self.ext_mean[:n_valid] = mean[:n_valid]
+        sd = variance[:n_valid].clamp_min(0.0).sqrt().clamp_min(1e-12)
+        self.ext_sd[:n_valid] = sd
+        self.floor.fill_(float("inf"))
+        # the reference's floor, operation for operation
+        self.floor[:n_valid] = (
+            self.ext_mean[:n_valid] + self.sink.z_cut * self.ext_sd[:n_valid]
+        )
+        self.external_set = True
+
+    def _clear_best(self) -> None:
+        super()._clear_best()
+        self.entries.reset()
+        self._n_records = None
+
+    def _consume(self, spectrum: Spectrum, batch: HypBatch, rows: slice) -> None:
+        ok = fused_kernel_loader.lean_irfft_emit_transposed(
+            spectrum.native,
+            self.n_psi,
+            hyp_offset=batch.virtual_offset,
+            outs=[self.corr_sum[rows], self.corr_sum2[rows], self.best_packed[rows]],
+            floor=self.floor[rows],
+            sink=self.entries.state,
+            row_offset=rows.start,
+        )
+        if not ok:
+            raise RuntimeError(
+                f"the fused emitting kernel rejected a ({spectrum.native.dtype}, "
+                f"{tuple(spectrum.native.shape)}) spectrum at n_psi={self.n_psi}"
             )
+
+    def needs_rerun(self) -> bool:
+        """Read the record count (the block's host sync); grow on overflow."""
+        count = self.entries.count()
+        if count > self.entries.capacity:
+            self.entries.grow(count)
+            self._n_records = None
+            return True
+        self._n_records = count
+        return False
+
+    @torch.no_grad()
+    def finalize_into(
+        self, outs: Mapping[str, torch.Tensor], start: int, n_valid: int
+    ) -> None:
+        """The maps with the external moments, then the block's entries."""
+        if not self.external_set:
+            raise RuntimeError(
+                "fused entry emission needs the block's moments before it runs "
+                "(set_external_moments)"
+            )
+        super().finalize_into(outs, start, n_valid)
+        mean, sd = self.ext_mean, self.ext_sd
+        best = self._best()[0][:n_valid]
+        for key, value in (
+            ("mean", mean[:n_valid]),
+            ("variance", sd[:n_valid] ** 2),
+            ("zscore", (best - mean[:n_valid]) / sd[:n_valid]),
+        ):
+            target = outs[key]
+            target[start : start + n_valid] = value.to(target.device, target.dtype)
+        self.external_set = False
+        # the count needs_rerun() read for this block (a graph replay runs no Python,
+        # so it is consumed here and never carried over to the next block)
+        n = self.entries.count() if self._n_records is None else self._n_records
+        self._n_records = None
+        if n > self.entries.capacity:
+            raise RuntimeError(
+                f"the entry buffer overflowed ({n} > {self.entries.capacity} "
+                "records): rerun the block after needs_rerun()"
+            )
+        if n == 0:
+            return
+        keys, value = self.entries.records(n)
+        keys, order = torch.sort(keys)  # deterministic order; keys are unique
+        value = value[order]
+        row = keys >> 32
+        flat = keys & 0xFFFFFFFF
+        n_psi = self.n_psi
+        virtual = torch.div(flat, n_psi, rounding_mode="floor")
+        psi = (n_psi - flat % n_psi) % n_psi  # irfft(C), not irfft(conj C)
+        _add_entries(self.sink, row, virtual, psi, value, mean, sd, start, n_valid)
 
 
 def fused_stats_supported(spec: SpectrumSpec) -> bool:
@@ -592,14 +831,15 @@ def fused_stats_supported(spec: SpectrumSpec) -> bool:
 
 
 def make_block_stats(spec: SpectrumSpec, *, fused: bool) -> BlockStats:
-    """A fresh block accumulator for ``spec`` (the fused kernel when ``fused``)."""
+    """A fresh block accumulator for ``spec`` (the fused kernel when ``fused``).
+
+    Inside :func:`emit_entries` an emitting one.
+    """
     if _EMIT is not None:
-        if fused:
-            raise RuntimeError(
-                "entry emission needs the reference reduction: search with "
-                "Tuning(use_fused_kernel=False, use_cuda_graph=False)"
-            )
-        return EmittingBlockStats(
+        emitting: type[FusedEmittingBlockStats | EmittingBlockStats] = (
+            FusedEmittingBlockStats if fused else EmittingBlockStats
+        )
+        return emitting(
             n_sub=spec.n_sub,
             gemm_pixels=spec.gemm_pixels,
             n_psi=spec.n_psi,
