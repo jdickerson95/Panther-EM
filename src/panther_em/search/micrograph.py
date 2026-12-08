@@ -12,6 +12,9 @@
 - ``hypothesis_scale (D, N)``: optional, the factor every ``(plane, template row)``
   hypothesis's correlation is multiplied by (after-CTF noise normalization,
   :mod:`panther_em.search.normalization`).
+- ``psi_modulation (D, N, 9)``: optional, its in-plane (psi) modulation: each psi
+  sample of a hypothesis is further multiplied by ``m(i)`` before the maximum
+  (:func:`panther_em.search.normalization.psi_modulation`).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import torch
 
 from panther_em._hdf5 import check_format, create_dataset, write_format
 from panther_em.filters.curves import curve_to_grid
+from panther_em.search.correlation.reduction import PSI_MOD_ROWS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -98,6 +102,13 @@ class Micrograph:
         and the threshold test its noise variances by its square. Set by
         :func:`panther_em.search.normalization.normalize`; ``None`` (default) leaves
         every hypothesis unscaled.
+    psi_modulation : torch.Tensor, optional
+        ``(D, N, 9)`` float64 CPU coefficients ``(m_0, a_1, b_1, ..., a_4, b_4)`` of
+        every hypothesis's psi modulation ``m(i)`` (needs ``hypothesis_scale``): the
+        search multiplies psi sample ``i`` by ``hypothesis_scale * m(i)`` before the
+        maximum and the moments by ``hypothesis_scale`` alone; the threshold test
+        takes the largest factor. Set by
+        :func:`panther_em.search.normalization.normalize` with ``psi_harmonics > 0``.
     """
 
     name: str
@@ -110,6 +121,7 @@ class Micrograph:
     pixel_size: float
     mask: torch.Tensor | None = None
     hypothesis_scale: torch.Tensor | None = None
+    psi_modulation: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Validate (never coerce); see :meth:`prepare`."""
@@ -185,6 +197,24 @@ class Micrograph:
                 )
             if not bool(torch.isfinite(hs).all()) or bool((hs <= 0).any()):
                 raise ValueError("hypothesis_scale must be finite and positive")
+
+        pm = self.psi_modulation
+        if pm is not None:
+            if hs is None:
+                raise ValueError("psi_modulation needs hypothesis_scale")
+            if (
+                pm.dim() != 3
+                or tuple(pm.shape[:2]) != tuple(hs.shape)
+                or int(pm.shape[2]) != PSI_MOD_ROWS
+                or pm.dtype is not torch.float64
+                or pm.device.type != "cpu"
+            ):
+                raise ValueError(
+                    f"psi_modulation must be a float64 CPU {(*hs.shape, PSI_MOD_ROWS)} "
+                    "tensor"
+                )
+            if not bool(torch.isfinite(pm).all()):
+                raise ValueError("psi_modulation must be finite")
 
     @classmethod
     def prepare(
@@ -327,6 +357,8 @@ class Micrograph:
                 create_dataset(f, "mask", self.mask.numpy())
             if self.hypothesis_scale is not None:
                 create_dataset(f, "hypothesis_scale", self.hypothesis_scale.numpy())
+            if self.psi_modulation is not None:
+                create_dataset(f, "psi_modulation", self.psi_modulation.numpy())
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device | str = "cpu") -> Micrograph:
@@ -350,6 +382,9 @@ class Micrograph:
                 mask=read("mask") if "mask" in f else None,
                 hypothesis_scale=(
                     read("hypothesis_scale") if "hypothesis_scale" in f else None
+                ),
+                psi_modulation=(
+                    read("psi_modulation") if "psi_modulation" in f else None
                 ),
             )
         return micrograph.to(device)

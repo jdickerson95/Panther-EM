@@ -29,6 +29,7 @@ from pydantic import Field, model_validator
 
 from panther_em._precision import Precision
 from panther_em.approximation import PerSpatialFrequencyErrorTable
+from panther_em.approximation.errors import reconstruction_power_harmonics
 from panther_em.filters import WhiteningFilter, ctf_planes
 from panther_em.managers import leopard
 from panther_em.managers._common import (
@@ -176,6 +177,16 @@ class SearchConfig(ProgramConfig):
         plane which matches 2DTM theory mathematically. ``"before_ctf"``: Panther-EM's
         original behavior, every template projection at unit variance before the CTF,
         which is incorrect due to spatial-frequency dependent noise variance.
+    psi_harmonics : int
+        With ``after_ctf``, also resolve each hypothesis's noise variance over the
+        in-plane angle: harmonics ``2 psi .. 2 J psi`` of the micrograph's own
+        anisotropic noise power under each (astigmatic) CTF plane against each template
+        row's anisotropic power (``J`` in 1..4; 0, the default, keeps one factor per
+        ``(plane, template)``). Matters for elongated templates (a few percent rms
+        variance over psi at a few hundred A of astigmatism, a null cut about 0.07 z
+        higher); negligible for globular ones. Costs one pass over the template rows
+        per run and a modulated reduction kernel. See
+        :mod:`panther_em.search.normalization`.
     """
 
     program: ClassVar[str] = "search"
@@ -199,9 +210,12 @@ class SearchConfig(ProgramConfig):
     prefetch: int = Field(default=0, ge=0)
     device: str = "cpu"
     normalization: Literal["after_ctf", "before_ctf"] = "after_ctf"
+    psi_harmonics: int = Field(default=0, ge=0, le=4)
 
     @model_validator(mode="after")
     def _links(self) -> SearchConfig:
+        if self.psi_harmonics and self.normalization != "after_ctf":
+            raise ValueError("psi_harmonics needs normalization: after_ctf")
         names = [m.key for m in self.micrographs]
         if len(set(names)) != len(names):
             raise ValueError("micrograph names must be unique")
@@ -292,8 +306,18 @@ class _Run:
         self.normalization_reports: dict[str, dict] = {}
         # the table whose kept correlation after-CTF normalization equalizes
         self.normalization_table: PerSpatialFrequencyErrorTable | None = None
+        # (J + 1, N, F) angular harmonics of the template rows' kept power (psi mode)
+        self.power_harmonics: torch.Tensor | None = None
         if config.normalization == "after_ctf":
             self.normalization_table = self._normalization_table()
+            if config.psi_harmonics:
+                table = self.normalization_table
+                self.power_harmonics = reconstruction_power_harmonics(
+                    self.template.reconstructor,
+                    table.rectangles,
+                    pad=table.pad,
+                    n_harmonics=config.psi_harmonics,
+                )
 
     def _final_table_tag(self) -> str:
         """The table of the last stage that has one (the reported z-scores' stage)."""
@@ -395,7 +419,11 @@ class _Run:
         micrograph = self._prepare_unscaled(loaded)
 
         if self.normalization_table is not None:
-            micrograph, report = normalize(micrograph, self.normalization_table)
+            micrograph, report = normalize(
+                micrograph,
+                self.normalization_table,
+                power_harmonics=self.power_harmonics,
+            )
             self.normalization_reports[loaded.entry.key] = report
 
         return micrograph

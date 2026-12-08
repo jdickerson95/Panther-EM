@@ -194,7 +194,15 @@ class ThresholdTest:
                     f"the micrograph's hypothesis_scale is {tuple(scale.shape)}; the "
                     f"table's (plane, row) grid is {tuple(q_kept.shape)}"
                 )
-            s2 = scale.to(torch.float64).square()
+            s = scale.to(torch.float64)
+            if images.psi_modulation is not None:
+                # psi-resolved: the largest factor over psi (conservative for the gate)
+                from panther_em.search.normalization import (
+                    evaluate_modulation,
+                )
+
+                s = s * evaluate_modulation(images.psi_modulation, 64).amax(-1)
+            s2 = s.square()
             q_kept = q_kept * s2
             q_perp = q_perp * s2
         g_kept = weight @ t["signal_reconstruction_corr"]

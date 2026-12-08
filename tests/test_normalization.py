@@ -229,7 +229,7 @@ def test_scaled_fused_loop_matches_the_scaled_reference(
             ctx, spec, store, space, fused=True, graph=graph, scale=scale
         )
         assert plan.fused
-        assert (ctx.loops[plan.signature].graph is not None) == graph
+        assert (ctx.loops[(plan.signature, False)].graph is not None) == graph
         ref = _scaled_reference(result, spec, features, plan.hyps, 128, scale)
         mip, mean, var, best_virtual, _ = ref
         torch.testing.assert_close(maps.mip.cpu(), mip, **tol)

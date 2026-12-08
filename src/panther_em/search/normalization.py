@@ -97,7 +97,10 @@ def relative_sd(values: torch.Tensor) -> float:
 
 
 def normalize(
-    micrograph: Micrograph, table: PerSpatialFrequencyErrorTable
+    micrograph: Micrograph,
+    table: PerSpatialFrequencyErrorTable,
+    *,
+    power_harmonics: torch.Tensor | None = None,
 ) -> tuple[Micrograph, dict]:
     """``micrograph`` with every hypothesis scaled to one noise variance, and a report.
 
@@ -107,18 +110,56 @@ def normalize(
         Prepared on ``table``'s frequency axis; its noise curves set the factors.
     table : PerSpatialFrequencyErrorTable
         The error table whose kept correlation is equalized (the final stage's).
+    power_harmonics : torch.Tensor, optional
+        ``(J + 1, N, F)`` angular harmonics of the template rows' kept power
+        (:func:`~panther_em.approximation.errors.reconstruction_power_harmonics`,
+        ``1 <= J <= 4``). Given, the variance is resolved over psi (the image's own
+        anisotropy and the CTF's astigmatism, harmonics ``2 psi .. 2J psi``):
+        ``hypothesis_scale`` becomes the psi-RMS factor and ``psi_modulation`` is set.
 
     Returns
     -------
     tuple[Micrograph, dict]
-        The micrograph with :attr:`~Micrograph.hypothesis_scale` set, and a report:
-        the relative sd of ``e`` over every ``(plane, row)`` before, and the range and
-        relative sd of the factors.
+        The micrograph with :attr:`~Micrograph.hypothesis_scale` (and
+        :attr:`~Micrograph.psi_modulation`) set, and a report: the relative sd of
+        ``e`` over every ``(plane, row)`` before, the range and relative sd of the
+        factors and, psi-resolved, the rms over hypotheses of ``e``'s relative sd over
+        psi and the largest modulation.
     """
     if not torch.equal(micrograph.frequencies, table.frequencies):
         raise ValueError("the micrograph's curves are on another frequency axis")
     e = hypothesis_variance(micrograph.noise, template_power(table))
-    scale = hypothesis_scale(e)
+    modulation = None
+    psi_report: dict = {}
+    if power_harmonics is None:
+        scale = hypothesis_scale(e)
+    else:
+        from panther_em.search.correlation.reduction import (
+            PSI_MOD_HARMONICS,
+            PSI_MOD_ROWS,
+        )
+
+        n_harm = int(power_harmonics.shape[0]) - 1
+        if not 1 <= n_harm <= PSI_MOD_HARMONICS:
+            raise ValueError(
+                f"power_harmonics must carry 1 to {PSI_MOD_HARMONICS} harmonics, got "
+                f"{n_harm}"
+            )
+        if int(power_harmonics.shape[1]) != int(e.shape[1]):
+            raise ValueError("power_harmonics must have one row per template row")
+        e_psi = psi_variance(
+            noise_harmonics(micrograph, table, n_harm), power_harmonics, PSI_SAMPLES
+        )
+        scale, coeffs, peak = psi_modulation(e_psi, n_harm)
+        modulation = torch.zeros((*scale.shape, PSI_MOD_ROWS), dtype=torch.float64)
+        modulation[..., : coeffs.shape[-1]] = coeffs
+        rel = e_psi.std(-1, unbiased=False) / e_psi.mean(-1)
+        psi_report = {
+            "psi_harmonics": n_harm,
+            "psi_variance_rel_sd_rms": float(rel.square().mean().sqrt()),
+            "psi_variance_rel_sd_max": float(rel.max()),
+            "psi_peak_over_scale_max": float((peak / scale).max()),
+        }
     report = {
         "variance_rel_sd_before": relative_sd(e),
         "scale": {
@@ -126,5 +167,136 @@ def normalize(
             "max": float(scale.max()),
             "rel_sd": relative_sd(scale),
         },
+        **psi_report,
     }
-    return replace(micrograph, hypothesis_scale=scale), report
+    return (
+        replace(micrograph, hypothesis_scale=scale, psi_modulation=modulation),
+        report,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# In-plane (psi) dependence: astigmatism and the image's own anisotropy
+# --------------------------------------------------------------------------- #
+
+#: psi samples the variance is evaluated at before its harmonics are taken (period
+#: 180 deg, harmonics up to 8 psi: 64 is ample).
+PSI_SAMPLES = 64
+
+#: Sign of the in-plane rotation a correlogram sample stands for: sample ``i`` of
+#: ``irfft(C)`` is the template turned by ``PSI_SAMPLE_SIGN * 2 pi i / n_psi`` in the
+#: frequency plane (checked against measured null variances; see the tests).
+PSI_SAMPLE_SIGN = 1.0
+
+
+def noise_harmonics(
+    micrograph: Micrograph, table: PerSpatialFrequencyErrorTable, n_harmonics: int
+) -> torch.Tensor:
+    r"""``(D, J + 1, F)`` complex128 angular harmonics of each plane's noise power.
+
+    ``n_djF = ring mean of |x^|^2 CTF_d^2 e^{-2 i j phi} / (H W)`` on the table's axis:
+    ``n_d0`` is :attr:`Micrograph.noise`, ``j >= 1`` its anisotropy -- the CTF's
+    astigmatism and the image's own (astigmatic Thon rings of the specimen, edge
+    artefacts), which the ring mean averages away.
+    """
+    from panther_em.approximation.errors import angle_harmonics
+
+    image = micrograph.image
+    h, w = int(image.shape[0]), int(image.shape[1])
+    device = image.device
+    spectrum = torch.fft.rfft2(image)
+    power = spectrum.abs().square().to(torch.float64)
+    bins = table.image_bins((h, w), device)
+    cos_j, sin_j = angle_harmonics((h, w), n_harmonics, device, torch.float64)
+    n_planes = int(micrograph.ctf.shape[0])
+    out = torch.empty(
+        (n_planes, n_harmonics + 1, table.frequencies.numel()), dtype=torch.complex128
+    )
+    for d in range(n_planes):
+        v = power * micrograph.ctf[d].square()  # as Micrograph.prepare's noise
+        re = bins.ring_mean(v[None] * cos_j)
+        im = bins.ring_mean(v[None] * sin_j)
+        out[d] = torch.complex(re, -im).cpu() / float(h * w)
+    return out
+
+
+def psi_variance(
+    noise_h: torch.Tensor, power_h: torch.Tensor, n_samples: int
+) -> torch.Tensor:
+    r"""``(D, N, n_samples)`` float64 noise variance of every hypothesis over psi.
+
+    With ``noise_h (D, J + 1, F)`` (:func:`noise_harmonics`) and
+    ``power_h (J + 1, N, F)``
+    (:func:`~panther_em.approximation.errors.reconstruction_power_harmonics`),
+    ``E_dnj = sum_F n_djF conj(t_jnF)`` and, for correlogram sample ``i`` (in-plane
+    turn ``theta_i = PSI_SAMPLE_SIGN * 2 pi i / n_samples``),
+
+    .. math::
+
+        e_{dn}(\theta) = E_{dn0}
+        + 2 \mathrm{Re} \sum_{j \ge 1} E_{dnj} e^{2 i j \theta}.
+
+    ``j = 0`` alone is :func:`hypothesis_variance`.
+    """
+    n_harm = int(noise_h.shape[1]) - 1
+    e_h = torch.einsum("djf,jnf->dnj", noise_h, power_h.conj())  # (D, N, J + 1)
+    i = torch.arange(n_samples, dtype=torch.float64)
+    theta = PSI_SAMPLE_SIGN * 2 * torch.pi * i / n_samples
+    j = torch.arange(1, n_harm + 1, dtype=torch.float64)
+    phase = torch.polar(
+        torch.ones(n_harm, n_samples, dtype=torch.float64), 2 * j[:, None] * theta[None]
+    )
+    e = e_h[..., :1].real + 2 * torch.einsum("dnj,ji->dni", e_h[..., 1:], phase).real
+    return e
+
+
+def psi_modulation(
+    variance: torch.Tensor, n_harmonics: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Split ``f = (e / mean e)^{-1/2}`` (``(D, N, n)``) into scale and modulation.
+
+    Returns ``(scale (D, N), modulation (D, N, 1 + 2J), peak (D, N))``:
+
+    * ``scale``: the psi-RMS of ``f``. It multiplies the moment sums
+      (``sum_psi f^2 c^2 ~ scale^2 sum_psi c^2``: the psi dependence of ``f^2`` and of
+      ``c^2`` cancel only on average, a relative error of about ``var(e) / e^2``, 0.2 %
+      for a 4 % psi spread) and is what the closed-form moments use.
+    * ``modulation``: ``f / scale`` as ``(m_0, a_1, b_1, ..., a_J, b_J)``,
+      ``m(i) = m_0 + sum_j a_j cos(2 pi 2j i / n_psi) + b_j sin(2 pi 2j i / n_psi)``
+      at correlogram sample ``i``: what the reductions multiply each sample by before
+      the maximum. Harmonics above ``2J`` are dropped.
+    * ``peak``: ``scale * max_psi m``, the largest factor of the hypothesis (the
+      threshold test's conservative noise scale).
+    """
+    e = variance.to(torch.float64)
+    if not bool(torch.isfinite(e).all()) or bool((e <= 0).any()):
+        raise ValueError("hypothesis variances must be finite and positive")
+    n = int(e.shape[-1])
+    if n < 4 * n_harmonics + 2:
+        raise ValueError(f"{n} psi samples cannot carry {n_harmonics} harmonics")
+    f = (e / e.mean()).rsqrt()
+    scale = f.square().mean(-1).sqrt()
+    m = f / scale[..., None]
+    spec = torch.fft.rfft(m, dim=-1) / n
+    coeffs = [spec[..., 0].real]
+    for j in range(1, n_harmonics + 1):
+        coeffs += [2 * spec[..., 2 * j].real, -2 * spec[..., 2 * j].imag]
+    modulation = torch.stack(coeffs, dim=-1)
+    m_trunc = evaluate_modulation(modulation, n)
+    peak = scale * m_trunc.amax(-1)
+    return scale, modulation, peak
+
+
+def evaluate_modulation(modulation: torch.Tensor, n_psi: int) -> torch.Tensor:
+    """``(..., n_psi)`` ``m(i)`` of ``(..., 1 + 2J)`` coefficients.
+
+    See :func:`psi_modulation`.
+    """
+    n_harm = (int(modulation.shape[-1]) - 1) // 2
+    i = torch.arange(n_psi, dtype=modulation.dtype, device=modulation.device)
+    out = modulation[..., :1].expand(*modulation.shape[:-1], n_psi).clone()
+    for j in range(1, n_harm + 1):
+        ang = 2 * torch.pi * 2 * j * i / n_psi
+        out = out + modulation[..., 2 * j - 1 : 2 * j] * torch.cos(ang)
+        out = out + modulation[..., 2 * j : 2 * j + 1] * torch.sin(ang)
+    return out

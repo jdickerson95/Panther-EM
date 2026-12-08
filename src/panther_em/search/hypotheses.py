@@ -332,11 +332,11 @@ class HypothesisSet:
     # -- decoding ------------------------------------------------------------
 
     def select(self, values: torch.Tensor) -> torch.Tensor:
-        """``(D_sel, N_sel)`` entries of a ``(D, FF * O)`` per-hypothesis table."""
+        """``(D_sel, N_sel, ...)`` entries of a ``(D, FF * O, ...)`` table."""
         shape = (self.space.n_defocus, self.space.n_templates)
 
-        if tuple(values.shape) != shape:
-            raise ValueError(f"values must be {shape}, got {tuple(values.shape)}")
+        if tuple(values.shape[:2]) != shape:
+            raise ValueError(f"values must be {shape} (...), got {tuple(values.shape)}")
 
         planes = torch.as_tensor(self.defocus_planes(), dtype=torch.long)
         out = values[planes.to(values.device)]

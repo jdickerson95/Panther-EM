@@ -112,6 +112,7 @@ def lean_irfft_stats_transposed(
     hyp_offset: int = 0,
     outs: list[torch.Tensor] | None = None,
     hyp_scale: torch.Tensor | None = None,
+    psi_mod: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None: ...
 @overload
 def lean_irfft_stats_transposed(
@@ -121,6 +122,7 @@ def lean_irfft_stats_transposed(
     hyp_offset: int = 0,
     outs: list[torch.Tensor] | None = None,
     hyp_scale: torch.Tensor | None = None,
+    psi_mod: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None: ...
 def lean_irfft_stats_transposed(
     c: torch.Tensor,
@@ -129,6 +131,7 @@ def lean_irfft_stats_transposed(
     hyp_offset: int = 0,
     outs: list[torch.Tensor] | None = None,
     hyp_scale: torch.Tensor | None = None,
+    psi_mod: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -164,6 +167,12 @@ def lean_irfft_stats_transposed(
         Contiguous 1-D float32 factor of every hypothesis, indexed by its global id
         (``hyp_offset + q``): hypothesis ``q``'s correlogram is multiplied by
         ``hyp_scale[hyp_offset + q]`` (> 0) before the maximum and the moments.
+    psi_mod : torch.Tensor, optional
+        Contiguous ``(9, n)`` float32 psi modulation by global hypothesis id, rows
+        ``(m_0, a_1, b_1, ..., a_4, b_4)``: sample ``i`` of hypothesis ``q`` is further
+        multiplied by ``m_0 + sum_l a_l cos(2 pi 2l i / n_psi) + b_l sin(2 pi 2l i /
+        n_psi)`` before the maximum (not the moments, which take ``hyp_scale`` alone;
+        see :func:`panther_em.search.normalization.psi_modulation`).
 
     Returns
     -------
@@ -186,6 +195,7 @@ def lean_irfft_stats_transposed(
             int(hyp_offset),
             list(outs) if outs is not None else [],
             hyp_scale,
+            psi_mod,
         )
     except Exception as exc:
         if not _warned_runtime_failure:

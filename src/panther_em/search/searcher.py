@@ -431,6 +431,7 @@ class SearchSession:
                     "axis than the threshold test's table"
                 )
         scale = None if noise is None else noise.hypothesis_scale
+        modulation = None if noise is None else noise.psi_modulation
         if scale is not None:
             expected = (searcher.space.n_defocus, searcher.space.n_templates)
             if tuple(scale.shape) != expected:
@@ -467,6 +468,7 @@ class SearchSession:
             show_progress=exe.show_progress,
             local_bytes=exe.tuning.local_bytes,
             hypothesis_scale=scale,
+            psi_modulation=modulation,
         )
         self._mark("session")
 
