@@ -3,7 +3,9 @@
 In pipeline order:
 
 1. :mod:`.whitening` -- micrographs -> the dataset's whitening filter;
-2. :mod:`.decompose` -- template volume (+ whitening) -> decomposition;
+2. :mod:`.decompose` -- template volume (+ whitening) -> decomposition (over a point
+   group's asymmetric unit for a symmetric template; :mod:`.symmetry` checks that the
+   template's axes are where the search assumes);
 3. :mod:`.calibrate` -- decomposition + volume -> error tables per feature selection
    (and the cheap errors and rank suggestions);
 4. :mod:`.search` -- micrographs -> one search result each (resumable);
@@ -25,6 +27,7 @@ from panther_em.managers.decompose import DecomposeConfig
 from panther_em.managers.export import ExportConfig
 from panther_em.managers.null import NullConfig
 from panther_em.managers.search import SearchConfig
+from panther_em.managers.symmetry import SymmetryConfig
 from panther_em.managers.whitening import WhiteningConfig
 
 __all__ = [
@@ -33,5 +36,6 @@ __all__ = [
     "ExportConfig",
     "NullConfig",
     "SearchConfig",
+    "SymmetryConfig",
     "WhiteningConfig",
 ]

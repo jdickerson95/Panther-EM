@@ -48,6 +48,13 @@ def _read_fancy_last_axis(
     return source[..., idx]
 
 
+def _str_attr(value: Any) -> str | None:
+    """An HDF5 string attribute as ``str`` (``None`` when absent)."""
+    if value is None:
+        return None
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
 _METADATA_FIELDS = (
     "k_max",
     "eig_max",
@@ -66,6 +73,7 @@ _METADATA_FIELDS = (
     "warp_config",
     "block_energy",
     "normalized_projections",
+    "symmetry",
 )
 """Constructor keywords of the metadata both layouts share (and convert between)."""
 
@@ -91,6 +99,7 @@ class DecompositionBase(ABC):
     warp_config: WarpConfig
     block_energy: np.ndarray | None
     normalized_projections: bool | None
+    symmetry: str | None
 
     # Private state, initialized by the subclasses.
     _top_n_cache: dict[tuple[int, bool], np.ndarray]
@@ -265,6 +274,8 @@ class DecompositionBase(ABC):
         f.attrs["warp_config"] = json.dumps(self.warp_config.to_dict())
         if self.normalized_projections is not None:
             f.attrs["normalized_projections"] = self.normalized_projections
+        if self.symmetry is not None:
+            f.attrs["symmetry"] = str(self.symmetry)
 
     @staticmethod
     def _read_hdf5_metadata(f: h5py.File, path: Path) -> dict[str, Any]:
@@ -338,6 +349,8 @@ class DecompositionBase(ABC):
                 if "normalized_projections" in f.attrs
                 else None
             ),
+            # absent from files written before symmetry was recorded (C1)
+            "symmetry": _str_attr(f.attrs.get("symmetry")),
         }
 
     def _write_hdf5_optional_arrays(self, f: h5py.File) -> None:
@@ -616,6 +629,10 @@ class DecompositionResult(DecompositionBase):
     normalized_projections : bool | None
         Whether the projections were normalized to zero mean and unit variance
         before the polar warp. ``None`` when not recorded.
+    symmetry : str | None
+        The template's point group (``"C1"``, ``"D3"``, ...) when the orientations
+        are its asymmetric unit (:mod:`panther_em.symmetry`); ``None`` (C1) when not
+        recorded.
     """
 
     # Core SVD components
@@ -659,6 +676,7 @@ class DecompositionResult(DecompositionBase):
     # Pre-truncation energies of the rows' angular blocks, and the normalization flag
     block_energy: np.ndarray | None = field(default=None, repr=False)
     normalized_projections: bool | None = None
+    symmetry: str | None = None
 
     def __post_init__(self) -> None:
         """Validate shapes after initialization."""
@@ -976,6 +994,7 @@ class SparseDecompositionResult(DecompositionBase):
         volume_labels: np.ndarray | None = None,
         block_energy: np.ndarray | None = None,
         normalized_projections: bool | None = None,
+        symmetry: str | None = None,
         _h5_file: h5py.File | None = None,
     ) -> "SparseDecompositionResult":
         """Construct from compact arrays.
@@ -1026,6 +1045,8 @@ class SparseDecompositionResult(DecompositionBase):
             :class:`DecompositionResult`.
         normalized_projections : bool | None, optional
             Whether the projections were normalized before the polar warp.
+        symmetry : str | None, optional
+            The template's point group; see :class:`DecompositionResult`.
         _h5_file : h5py.File | None, optional
             Open HDF5 file handle backing ``U_data`` when it is a disk-backed
             ``h5py.Dataset`` (set internally by ``load(..., mmap=True)``).
@@ -1064,6 +1085,7 @@ class SparseDecompositionResult(DecompositionBase):
         obj.volume_labels = volume_labels
         obj.block_energy = block_energy
         obj.normalized_projections = normalized_projections
+        obj.symmetry = symmetry
 
         obj._U_data = U_data
         obj._S_data = S_data
