@@ -87,6 +87,7 @@ from panther_em.search.null_model import (
     predict_refined_null,
     reference_grid,
 )
+from panther_em.symmetry import PointGroup
 
 if TYPE_CHECKING:
     from leopard_em.analysis.analytic_null import (
@@ -519,7 +520,8 @@ def _model_inputs(
     result = state.template.result
     if result.phi_values is None or result.theta_values is None:
         raise ValueError("the decomposition records no orientations")
-    nside = healpix_nside(result.phi_values, result.theta_values)
+    symmetry = PointGroup.parse(result.symmetry).name
+    nside = healpix_nside(result.phi_values, result.theta_values, symmetry)
     spec = config.analytic
     device = spec.device or state.config.device
     box = state.template.template_shape
@@ -533,6 +535,8 @@ def _model_inputs(
         "template_filter": state.whitening.template_filter(box),
         "nside": nside,
         "n_psi": final.n_psi,
+        "symmetry": symmetry,
+        "n_orientations": int(result.num_orientations),
         "planes": final.planes,
         "n_filters": state.template.space.n_filters,
         "support": state.template.reconstructor.support,

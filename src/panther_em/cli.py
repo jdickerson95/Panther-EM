@@ -8,6 +8,7 @@
     panther-em search search.yaml
     panther-em export export.yaml
     panther-em null null.yaml
+    panther-em symmetry symmetry.yaml
 
 ``panther-em <program> --example`` prints a config with every field (defaults
 filled, required ones marked) to start from.
@@ -28,6 +29,7 @@ from panther_em.managers import (
     export,
     null,
     search,
+    symmetry,
     whitening,
 )
 
@@ -43,6 +45,7 @@ PROGRAMS: dict[str, tuple[ModuleType, type[ProgramConfig]]] = {
     "search": (search, search.SearchConfig),
     "export": (export, export.ExportConfig),
     "null": (null, null.NullConfig),
+    "symmetry": (symmetry, symmetry.SymmetryConfig),
 }
 
 

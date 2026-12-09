@@ -291,6 +291,10 @@ copies, predicted and measured 1- and 3-false-positive cuts agree within 0.15 z.
   coarser `defocus_step` if memory is short.
 * **Sharing nulls between micrographs** is untested beyond micrographs with nearly the same
   spectrum; per-micrograph nulls (the default) are the safe choice.
+* **Symmetric templates.** With a decomposition over a point group's asymmetric unit
+  (`decompose`'s `symmetry`, [symmetry.md](symmetry.md)) the analytic null counts the
+  unit's orientations. A C1 search of a symmetric template counts every distinct
+  hypothesis `|G|` times, so its analytic cut is conservative by roughly `ln|G| / t`.
 
 ## 7. Files
 

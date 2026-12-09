@@ -58,6 +58,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from panther_em.orientations import healpix_ipix
@@ -76,6 +77,7 @@ from panther_em.search.micrograph import Micrograph
 from panther_em.search.planning import DeviceInfo, plan_stage
 from panther_em.search.results import SearchResult, StageResult
 from panther_em.search.runner import StageRunner, Timeline
+from panther_em.symmetry import PointGroup, asymmetric_unit
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -127,6 +129,10 @@ class Searcher:
     nside, ipix : int and numpy.ndarray, or None
         The template's HEALPix grid and its orientations' NESTED pixel ids, when a
         stage samples orientations by level or searches neighborhoods.
+    symmetry : PointGroup
+        The template's point group (its decomposition's ``symmetry``, C1 when it
+        records none); a symmetric template's orientations must be the group's
+        asymmetric unit (:func:`~panther_em.symmetry.asymmetric_unit`).
     local : dict[int, LocalHypotheses]
         The neighborhoods of each local stage, by stage index.
     device_info : DeviceInfo
@@ -172,12 +178,22 @@ class Searcher:
         # template is not on a HEALPix grid)
         self.nside: int | None = None
         self.ipix = None
+        self.symmetry = PointGroup.parse(getattr(template.result, "symmetry", None))
         if any(isinstance(s.orientations, int) or s.is_local for s in self.stages):
             found = None
             if self.space.phi_deg is not None and self.space.theta_deg is not None:
                 found = healpix_ipix(self.space.phi_deg, self.space.theta_deg)
             if found is not None:
                 self.nside, self.ipix = found
+                unit = asymmetric_unit(self.nside, self.symmetry)
+                if not self.symmetry.is_trivial and not np.array_equal(
+                    np.sort(self.ipix), unit
+                ):
+                    raise ValueError(
+                        f"the template is {self.symmetry.name} but its orientations "
+                        f"are not the {self.symmetry.name} asymmetric unit of the "
+                        f"nside-{self.nside} HEALPix grid"
+                    )
         self.local: dict[int, LocalHypotheses] = {}
         self.device_info = DeviceInfo.probe(template.device)
         self.correlator = Correlator(
@@ -251,6 +267,7 @@ class Searcher:
                 seed_level=self.stages[index - 1].level,
                 rings=stage.local_rings,
                 template_ids=template_ids,
+                symmetry=self.symmetry,
             )
         except ValueError as exc:
             raise ValueError(f"stage {index}: {exc}") from exc

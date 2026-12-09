@@ -45,7 +45,14 @@ This module supplies Panther's side of the calculation, from Panther's own piece
   pixel, ``sqrt(pi / 3) / nside``, about the body x and y axes (the pixel lattice
   treated as locally square), each composed on the right of the rotation. A HEALPix
   x psi grid is uniform on SO(3), so its points are sampled as Haar-random
-  rotations.
+  rotations;
+* symmetry: a symmetric template's search covers only its point group's asymmetric
+  unit (:mod:`panther_em.symmetry`), whose ``n_orientations`` HEALPix pixels are the
+  hypotheses counted. Its templates at Haar-random rotations are distributed as at
+  random rotations of the unit (``g R`` projects as ``R``), so the field's
+  correlations are sampled as for C1; only the count changes. A C1 search of a
+  symmetric template counts each distinct hypothesis ``|G|`` times, which makes its
+  prediction conservative.
 
 SVD rank truncation and the polar warp are not modelled (the field is that of the
 exact templates); nor is the stage-1 gate, so the prediction is for a complete
@@ -84,7 +91,8 @@ from panther_em.decomposition.projections import (
     project_from_precomputed_dft,
 )
 from panther_em.filters.curves import curve_to_grid
-from panther_em.orientations import healpix_ipix
+from panther_em.orientations import healpix_ipix, level_rows
+from panther_em.symmetry import PointGroup, asymmetric_unit, canonical_orientations
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -159,18 +167,30 @@ def lag_grid_planes(
 
 
 def healpix_nside(
-    phi_deg: np.ndarray | torch.Tensor, theta_deg: np.ndarray | torch.Tensor
+    phi_deg: np.ndarray | torch.Tensor,
+    theta_deg: np.ndarray | torch.Tensor,
+    symmetry: str | PointGroup | None = None,
 ) -> int:
     """``nside`` of a decomposition's orientations, which must be a HEALPix grid.
 
     Raises unless the ``(O,)`` orientations (degrees) are the complete set of HEALPix
-    pixel centers at some ``nside``, the grid the analytic null models.
+    pixel centers at some ``nside`` or, with a ``symmetry``, the pixels of its
+    asymmetric unit (:func:`~panther_em.symmetry.asymmetric_unit`): the grid the
+    analytic null models.
     """
+    group = PointGroup.parse(symmetry)
     grid = healpix_ipix(phi_deg, theta_deg)
-    if grid is None or 12 * grid[0] ** 2 != int(np.asarray(phi_deg).size):
+    if grid is None or not np.array_equal(
+        np.sort(grid[1]), asymmetric_unit(grid[0], group)
+    ):
+        what = (
+            "a complete HEALPix grid"
+            if group.is_trivial
+            else f"the {group.name} asymmetric unit of a HEALPix grid"
+        )
         raise ValueError(
-            "the analytic null models a complete HEALPix grid of orientations; the "
-            "decomposition's orientations are not one"
+            f"the analytic null models {what} of orientations; the decomposition's "
+            "orientations are not one"
         )
     return int(grid[0])
 
@@ -508,6 +528,8 @@ def predict_null(
     support: torch.Tensor | None = None,
     normalize_projections: bool = True,
     reference: torch.Tensor | None = None,
+    symmetry: str | PointGroup | None = None,
+    n_orientations: int | None = None,
     mask_radius: float = 10.0,
     n_mean_samples: int = 3000,
     n_kappa_pairs: int = 256,
@@ -547,6 +569,11 @@ def predict_null(
     reference : torch.Tensor, optional
         ``(D_ref, d, d // 2 + 1)`` after-CTF reference noise of the run's planes on
         the template box (:func:`reference_grid`); ``None`` for ``before_ctf``.
+    symmetry : str or PointGroup, optional
+        The template's point group (recorded); default C1.
+    n_orientations : int, optional
+        Searched orientations: default the group's asymmetric unit of the
+        nside grid (``12 nside^2`` for C1).
     mask_radius : float
         The peak finder's suppression radius, pixels. Default 10.
     n_mean_samples, n_kappa_pairs, n_lattice_samples : int
@@ -605,13 +632,16 @@ def predict_null(
         _batches(sampler.rotations(n_lattice_samples), lattice_batch),
         lattice_neighbours(nside, n_psi),
     )
-    n_orientations = 12 * nside**2
+    group = PointGroup.parse(symmetry)
+    if n_orientations is None:
+        n_orientations = int(asymmetric_unit(nside, group).size)
     n_points = float(valid_area) * n_orientations * n_psi * n_filters * n_planes
     record: dict[str, Any] = {
         "engine": "panther_em.search",
         "nside": int(nside),
         "n_psi": int(n_psi),
-        "orientations": n_orientations,
+        "symmetry": group.name,
+        "orientations": int(n_orientations),
         "planes": n_planes,
         "hypotheses": n_orientations * n_psi * n_filters * n_planes,
         "normalization": "before_ctf" if reference is None else "after_ctf",
@@ -731,27 +761,61 @@ def _neighbours(
     psi_index: int,
     rings: int = 1,
     psi_steps: int = 1,
+    grid: _UnitGrid | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A grid point's neighbourhood: views x in-plane angles, without the point.
 
     The HEALPix (NESTED) pixels within ``rings`` rings of its view, each at the
-    in-plane angles within ``psi_steps`` steps of its own.
+    in-plane angles within ``psi_steps`` steps of its own. Without ``grid`` the
+    orientation rows are the pixel ids (a whole grid); with it, rows of an
+    asymmetric unit, and a neighbour outside the unit is its symmetry mate inside
+    (:func:`~panther_em.symmetry.canonical_orientations`, the in-plane angle
+    included).
     """
-    views = {int(orientation)}
-    frontier = [int(orientation)]
+    pixel = int(orientation) if grid is None else int(grid.ipix[int(orientation)])
+    views = {pixel}
+    frontier = [pixel]
     for _ in range(int(rings)):
         ring = hp.get_all_neighbours(int(nside), frontier, nest=True)
         new = {int(v) for v in np.asarray(ring).reshape(-1) if int(v) >= 0} - views
         views |= new
         frontier = sorted(new)
-    orientations, psis = [], []
+    pixels, psis = [], []
     for view in sorted(views):
         for step in range(-int(psi_steps), int(psi_steps) + 1):
-            if view == orientation and step == 0:
+            if view == pixel and step == 0:
                 continue
-            orientations.append(view)
+            pixels.append(view)
             psis.append((psi_index + step) % n_psi)
-    return torch.as_tensor(orientations), torch.as_tensor(psis)
+    if grid is None:
+        return torch.as_tensor(pixels), torch.as_tensor(psis)
+    return grid.rows(np.asarray(pixels), np.asarray(psis), n_psi)
+
+
+@dataclass(frozen=True)
+class _UnitGrid:
+    """An asymmetric unit's rows on its HEALPix grid (for :func:`_neighbours`)."""
+
+    nside: int
+    ipix: np.ndarray  # (O,) NESTED pixel of each orientation row
+    group: PointGroup
+
+    def rows(
+        self, pixels: np.ndarray, psi_index: np.ndarray, n_psi: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(row, psi_index)`` of grid points, each moved into the unit."""
+        theta, phi = hp.pix2ang(self.nside, pixels, nest=True)
+        step = 360.0 / n_psi
+        c_phi, c_theta, c_psi = canonical_orientations(
+            np.degrees(phi), np.degrees(theta), psi_index * step, self.group
+        )
+        target = hp.ang2pix(
+            self.nside, np.radians(c_theta), np.radians(c_phi), nest=True
+        )
+        row_of = level_rows(self.nside, self.ipix, 0, self.group)
+        rows = row_of[np.asarray(target, dtype=np.int64)]
+        j = np.rint(c_psi / step).astype(np.int64) % n_psi
+        return torch.as_tensor(rows), torch.as_tensor(j)
 
 
 # pylint: disable=too-many-locals,too-many-arguments,too-many-statements
@@ -775,6 +839,8 @@ def predict_refined_null(
     support: torch.Tensor | None = None,
     normalize_projections: bool = True,
     reference: torch.Tensor | None = None,
+    symmetry: str | PointGroup | None = None,
+    n_orientations: int | None = None,
     shift_radius: int = 1,
     condition_radius: int = 2,
     neighbour_rings: int = 1,
@@ -853,6 +919,10 @@ def predict_refined_null(
         As for :func:`predict_null`.
     reference : torch.Tensor, optional
         As for :func:`predict_null`.
+    symmetry, n_orientations : optional
+        As for :func:`predict_null`; ``search_templates`` must hold the group's
+        asymmetric unit (a candidate's grid neighbours outside it are their
+        symmetry mates inside).
     shift_radius : int
         Positions refinement scores about each candidate, +-pixels. Default 1 (on
         xenon_131, +-2 px gives the same gains within 0.03 z at 2.5x the cost).
@@ -905,8 +975,18 @@ def predict_refined_null(
         raise ValueError(
             f"plane_defocus has {len(plane_defocus)} values for {n_planes} planes"
         )
-    if search_templates.n_orientations != 12 * nside**2:
+    group = PointGroup.parse(symmetry)
+    unit = asymmetric_unit(nside, group)
+    if search_templates.n_orientations != unit.size or (
+        n_orientations is not None and int(n_orientations) != unit.size
+    ):
         raise ValueError("search_templates must hold the searched HEALPix grid")
+    unit_grid = None
+    if not group.is_trivial:
+        found = healpix_ipix(search_templates.phi, search_templates.theta)
+        if found is None or found[0] != nside:
+            raise ValueError("search_templates' orientations are not the HEALPix grid")
+        unit_grid = _UnitGrid(int(nside), found[1], group)
     sampler = _Sampler(torch.Generator().manual_seed(int(seed)))
     mean = estimate_mean_template(
         project,
@@ -945,7 +1025,13 @@ def predict_refined_null(
     def search_scores(orientation: int, psi_index: int, plane: int) -> torch.Tensor:
         """The search's own templates: the candidate, then its grid neighbours."""
         o_n, j_n = _neighbours(
-            nside, n_psi, orientation, psi_index, neighbour_rings, neighbour_psi_steps
+            nside,
+            n_psi,
+            orientation,
+            psi_index,
+            neighbour_rings,
+            neighbour_psi_steps,
+            unit_grid,
         )
         o = torch.cat([torch.tensor([orientation]), o_n])
         j = torch.cat([torch.tensor([psi_index]), j_n])
