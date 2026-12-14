@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 
 from panther_em._precision import Precision
 from panther_em.approximation import PerSpatialFrequencyErrorTable
-from panther_em.filters import WhiteningFilter, ctf_planes
+from panther_em.filters import OpticsCorrection, WhiteningFilter, ctf_planes
 from panther_em.managers import leopard
 from panther_em.managers._common import (
     Model,
@@ -65,13 +65,35 @@ from panther_em.search.normalization import (
 
 
 class Optics(Model):
-    """The dataset's optics (Leopard-EM's optics-group names and units)."""
+    """The dataset's optics (Leopard-EM's optics-group names and units).
+
+    ``mag_matrix`` (Leopard-EM's flat ``[a00, a01, a10, a11]``, yx, the real-space
+    matrix applied to each projection, as PICASSO refines it) and ``odd_zernikes``
+    (torch-ctf / Leopard-EM's ``Z31c``, ``Z31s``, ``Z33c``, ``Z33s``: beam tilt and
+    trefoil) are corrected on each micrograph
+    (:class:`~panther_em.filters.OpticsCorrection`): the result's maps are then in
+    the *search frame* (the micrograph resampled by ``mag_matrix`` about its centre)
+    and :mod:`~.export` maps positions back to the micrograph. The CTF (each entry's
+    defocus and astigmatism) stays the one fitted on the micrograph.
+    """
 
     pixel_size: float = Field(gt=0)  # Angstrom / px
     voltage: float = 300.0  # kV
     spherical_aberration: float = 2.7  # mm
     amplitude_contrast_ratio: float = 0.07
     phase_shift: float = 0.0  # degrees
+    mag_matrix: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    odd_zernikes: dict[str, float] | None = None
+
+    def correction(self) -> OpticsCorrection | None:
+        """The micrograph-side correction of ``mag_matrix`` / ``odd_zernikes``."""
+        return OpticsCorrection.create(
+            mag_matrix=self.mag_matrix,
+            odd_zernikes=self.odd_zernikes,
+            pixel_size=self.pixel_size,
+            voltage=self.voltage,
+            spherical_aberration=self.spherical_aberration,
+        )
 
 
 class MicrographEntry(Model):
@@ -452,10 +474,14 @@ class _Run:
         config, entry = self.config, loaded.entry
 
         if isinstance(loaded.data, Micrograph):
-            return loaded.data.to(self.device).with_mask(loaded.mask)
+            mask, correction = loaded.mask, config.optics.correction()
+            if correction is not None and mask is not None:
+                mask = correction.mask_to_search(mask)
+            return loaded.data.to(self.device).with_mask(mask)
 
         raw = loaded.data.to(self.device)
         optics = config.optics
+        correction = optics.correction()
         mean = (entry.defocus_u + entry.defocus_v) / 2
         ctf = ctf_planes(
             (int(raw.shape[0]), int(raw.shape[1])),
@@ -467,8 +493,12 @@ class _Run:
             spherical_aberration=optics.spherical_aberration,
             amplitude_contrast=optics.amplitude_contrast_ratio,
             phase_shift=optics.phase_shift,
+            transform_matrix=None if correction is None else correction.ctf_transform,
             device=self.device,
         )
+        mask = loaded.mask
+        if correction is not None and mask is not None:
+            mask = correction.mask_to_search(mask)
         micrograph = Micrograph.prepare(
             raw,
             entry.key,
@@ -476,7 +506,8 @@ class _Run:
             ctf,
             self.tables[config.noise_tag],
             pixel_size=optics.pixel_size,
-            mask=loaded.mask,
+            mask=mask,
+            correction=None if correction is None else correction.apply,
         )
 
         if config.cache_micrographs:

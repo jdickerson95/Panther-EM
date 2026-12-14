@@ -9,9 +9,13 @@ the search result file (which the ``search`` program made a Leopard-EM
 match-template result too).
 
 The optics, the micrograph and the template volume come from the configs the result
-files record. ``scaled_mip`` is Panther-EM's z-score; ``mip`` and the correlation mean
-and standard deviation are Panther-EM's divided by each micrograph's median correlation
-standard deviation, which brings them near Leopard-EM's unit-noise scale (see
+files record. With a ``mag_matrix`` in the optics the result's maps are in the search
+frame; positions are mapped back to the micrograph, and the ``mag_matrix`` and
+``odd_zernikes`` go into the optics columns for Leopard-EM's refinement (which
+applies the matrix to its CTF as well as to the projection). ``scaled_mip`` is
+Panther-EM's z-score; ``mip`` and the correlation mean and standard deviation are
+Panther-EM's divided by each micrograph's median correlation standard deviation,
+which brings them near Leopard-EM's unit-noise scale (see
 :mod:`~.leopard`), as its refinement's pose selection and ``refined_scaled_mip`` need.
 The ``panther_*`` columns are kept in the stack but not in Leopard-EM's refinement
 output.
@@ -89,8 +93,11 @@ def table(path: Path, radius: float) -> tuple[pd.DataFrame, tuple[int, int]]:
             "defocus_u": entry.defocus_u,
             "defocus_v": entry.defocus_v,
             "astigmatism_angle": entry.astigmatism_angle,
+            "mag_matrix": optics.mag_matrix,
+            "odd_zernikes": optics.odd_zernikes,
         },
         radius=radius,
+        correction=optics.correction(),
     )
     h, w = result.geometry.template_shape
     return rows, (int(h), int(w))

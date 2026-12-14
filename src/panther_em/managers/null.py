@@ -592,6 +592,7 @@ def _predict_refined(
     plane_defocus = offsets_all if planes is None else [offsets_all[i] for i in planes]
 
     box = state.template.template_shape
+    correction = optics.correction()
 
     def refine_ctf(relative: np.ndarray) -> torch.Tensor:
         # on the template box, as refine_template's calculate_ctf_filter_stack
@@ -605,6 +606,7 @@ def _predict_refined(
             spherical_aberration=optics.spherical_aberration,
             amplitude_contrast=optics.amplitude_contrast_ratio,
             phase_shift=optics.phase_shift,
+            transform_matrix=None if correction is None else correction.ctf_transform,
             device=inputs["device"],
         )
 

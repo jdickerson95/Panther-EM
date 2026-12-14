@@ -43,6 +43,7 @@ import h5py
 # PEP 810: make the leopard_em imports `lazy import`s once requires-python >= 3.15
 # (~0.4 s, paid by every program though only export and search write for Leopard-EM).
 import leopard_em
+import numpy as np
 import torch
 from leopard_em.analysis.match_template_peaks import (
     MatchTemplatePeaks,
@@ -71,9 +72,16 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
+    from panther_em.filters import OpticsCorrection
     from panther_em.search import SearchResult
 
-EXTRA_COLUMNS = ("panther_label", "panther_score", "panther_stage")
+EXTRA_COLUMNS = (
+    "panther_label",
+    "panther_score",
+    "panther_stage",
+    "panther_search_pos_y",
+    "panther_search_pos_x",
+)
 """Panther-EM columns appended to Leopard-EM's (refinement does not keep them)."""
 
 
@@ -216,6 +224,7 @@ def particle_table(
     template_path: str | Path | None,
     optics: dict[str, Any],
     radius: float,
+    correction: OpticsCorrection | None = None,
 ) -> pd.DataFrame:
     """Leopard-EM's particle table of ``result``'s particles (:func:`pick_particles`).
 
@@ -234,6 +243,10 @@ def particle_table(
         ``defocus_u``, ``defocus_v``, ``astigmatism_angle``, ...).
     radius : float
         Minimum distance between particles, pixels.
+    correction : OpticsCorrection, optional
+        The search's micrograph correction (its optics' ``mag_matrix``): positions
+        are mapped from the search frame to the micrograph (rounded);
+        ``panther_search_pos_y`` / ``_x`` keep the search-frame ones.
     """
     maps = match_template_maps(result)
     pos_y, pos_x = pick_particles(result, radius)
@@ -251,6 +264,19 @@ def particle_table(
         total_correlations=0,
     )
     df = match_template_peaks_to_dataframe(peaks)
+    df["panther_search_pos_y"] = pos_y.numpy()
+    df["panther_search_pos_x"] = pos_x.numpy()
+    if correction is not None and correction.mag_matrix is not None:
+        # The maps are in the search frame (the micrograph resampled by the mag
+        # matrix): particle centres back to the micrograph. Leopard-EM reads the
+        # statistic maps (correlation mean / variance, slowly varying) at the
+        # micrograph position, up to |A - I| x half the image away.
+        box_h, box_w = result.geometry.template_shape
+        shape = result.geometry.image_shape
+        centres = np.c_[pos_y.numpy() + box_h // 2, pos_x.numpy() + box_w // 2]
+        det = np.rint(correction.to_detector(centres, shape)).astype(np.int64)
+        df["pos_y"] = det[:, 0] - box_h // 2
+        df["pos_x"] = det[:, 1] - box_w // 2
 
     stage = result.last_stage[0].cpu()[pos_y, pos_x]
     df["total_correlations"] = [

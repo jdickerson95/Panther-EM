@@ -23,6 +23,7 @@ from panther_em._hdf5 import check_format, create_dataset, write_format
 from panther_em.filters.curves import curve_to_grid
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from panther_em.approximation.errors import PerSpatialFrequencyErrorTable
@@ -173,6 +174,7 @@ class Micrograph:
         *,
         pixel_size: float,
         mask: torch.Tensor | None = None,
+        correction: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> Micrograph:
         """Whiten one micrograph and estimate its noise-model curves and level map.
 
@@ -193,7 +195,13 @@ class Micrograph:
         pixel_size : float
             Angstrom per pixel.
         mask : torch.Tensor, optional
-            ``(H, W)`` bool mask for pixels with a valid a particle center.
+            ``(H, W)`` bool mask for pixels with a valid a particle center (in the
+            frame of the returned image).
+        correction : callable, optional
+            Applied to the whitened ``(H, W)`` image before its normalization and
+            curves, e.g. :meth:`~panther_em.filters.OpticsCorrection.apply` (odd
+            aberrations, magnification matrix; ``ctf`` must then be the planes of
+            the corrected frame).
 
         Returns
         -------
@@ -230,6 +238,10 @@ class Micrograph:
             * whitening.image_filter(name, shape, device),
             s=shape,
         )
+        if correction is not None:
+            filtered = correction(filtered)
+            if tuple(filtered.shape) != shape:
+                raise ValueError("the correction must keep the image shape")
         image = (filtered - filtered.mean()) / filtered.std()
         spectrum = torch.fft.rfft2(image)
 
