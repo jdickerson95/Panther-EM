@@ -16,6 +16,7 @@ from pathlib import Path
 import h5py
 import mrcfile
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 import yaml
@@ -43,6 +44,7 @@ from panther_em.managers import (
     SearchConfig,
     WhiteningConfig,
     calibrate,
+    export,
     leopard,
     search,
 )
@@ -500,6 +502,90 @@ def test_export_stack(pipeline):
     # Leopard-EM reads the statistic maps through the path columns
     maps = stack.get_local_stat_maps(use_stored=False)
     assert all(v.shape == (len(df), 17, 17) for v in maps.values())
+
+
+@pytest.mark.parametrize("frame", ["search", "detector"])
+def test_export_of_a_corrected_search(pipeline, tmp_path, frame):
+    """A search with a mag matrix and odd terms: refine in its frame, or the detector's.
+
+    m0's result, relabelled as a corrected search (its maps unchanged), so the export
+    sees search-frame maps and has to place the particles and the optics.
+    """
+    module, out = pipeline
+    path = tmp_path / "m0_result.h5"
+    shutil.copy(out / "m0_result.h5", path)
+    searched = read_config(path, SearchConfig)
+    optics = searched.optics.model_copy(
+        update={
+            "mag_matrix": [1.006, 0.004, -0.003, 0.995],
+            "odd_zernikes": {"Z31c": 30.0, "Z33s": -10.0},
+        }
+    )
+    with h5py.File(path, "a") as f:
+        f.attrs["panther_em_config"] = searched.model_copy(
+            update={"optics": optics}
+        ).model_dump_json()
+    config = ExportConfig(results=[path], output=tmp_path / "particles.h5", frame=frame)
+    df = export.run(config).get_dataframe_copy()
+    assert len(df) >= 1
+
+    correction = optics.correction()
+    entry = searched.micrographs[0]
+    shape = SearchResult.load(path).geometry.image_shape
+    half = module.BOX // 2
+    search_pos = df[["panther_search_pos_y", "panther_search_pos_x"]].to_numpy()
+    detector = correction.to_detector(search_pos + half, shape)
+    np.testing.assert_allclose(
+        df[["panther_detector_pos_y_img", "panther_detector_pos_x_img"]].to_numpy(),
+        detector,
+    )
+    assert not np.allclose(detector, np.rint(detector))  # positions off the lattice
+
+    if frame == "detector":
+        np.testing.assert_array_equal(
+            df[["pos_y", "pos_x"]].to_numpy(), np.rint(detector).astype(int) - half
+        )
+        assert Path(df["micrograph_path"].iloc[0]) == entry.path
+        assert json.loads(df["mag_matrix"].iloc[0]) == optics.mag_matrix
+        assert json.loads(df["odd_zernikes"].iloc[0]) == optics.odd_zernikes
+        assert not config.search_frame_micrograph(entry.key).exists()
+        return
+
+    # search frame: the search's own pixels, on the corrected micrograph
+    np.testing.assert_array_equal(df[["pos_y", "pos_x"]].to_numpy(), search_pos)
+    written = config.search_frame_micrograph(entry.key)
+    assert written == tmp_path / "particles_micrographs" / f"{entry.key}.mrc"
+    assert set(df["micrograph_path"]) == {str(written)}
+    expected = correction.apply(read_micrograph(entry.path)).numpy()
+    with mrcfile.open(written) as mrc:
+        np.testing.assert_allclose(mrc.data, expected, rtol=0, atol=1e-6)
+        assert float(mrc.voxel_size.x) == pytest.approx(optics.pixel_size)
+    # a real CTF with no transform: the search's own, as plain parameters
+    first = df.iloc[0]
+    for name in ("mag_matrix", "odd_zernikes"):
+        assert first[name] is None or pd.isna(first[name]), name
+    ctf = correction.search_frame_ctf(
+        entry.defocus_u, entry.defocus_v, entry.astigmatism_angle
+    )
+    for name in ("defocus_u", "defocus_v", "astigmatism_angle", "spherical_aberration"):
+        assert first[name] == pytest.approx(ctf[name])
+    assert json.loads(first["even_zernikes"]) == pytest.approx(ctf["even_zernikes"])
+    # the exported centres map back to the micrograph unrounded
+    np.testing.assert_allclose(
+        leopard.detector_positions(df, correction, shape, ("pos_y_img", "pos_x_img")),
+        detector,
+    )
+    # Leopard-EM reads the statistic maps at the search pixel itself
+    stack = ParticleStackHDF5(hdf5_path=str(config.output))
+    std = stack.get_local_stat_maps(
+        columns=["correlation_variance_path"], use_stored=False
+    )["correlation_variance_path"]
+    leo = MatchTemplateResultHDF5.from_hdf5(path)
+    margin = (stack.extracted_box_size[0] - module.BOX) // 2
+    for i, (y, x) in enumerate(search_pos):
+        torch.testing.assert_close(
+            std[i, margin, margin], leo.correlation_variance[y, x]
+        )
 
 
 def test_correlation_scales_per_stage():

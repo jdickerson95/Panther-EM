@@ -29,12 +29,18 @@ Order in :meth:`OpticsCorrection.apply`: the odd-aberration phase on the detecto
 grid, then the resampling (2x Fourier oversampling, then a 5th-order spline: >= 0.999
 of the exact transfer up to Nyquist at any sub-pixel offset). The search's maps are in
 the search frame; :meth:`to_detector` maps positions back.
+
+A refinement can work in the search frame too (:mod:`~panther_em.managers.export`):
+on the corrected micrograph, with no matrix and no odd terms, a real CTF and the
+search's own pixel lattice. Its CTF is the search's, the detector CTF at ``A^T k``;
+:meth:`OpticsCorrection.search_frame_ctf` writes it as plain (untransformed)
+defocus, astigmatism and Cs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -45,6 +51,13 @@ if TYPE_CHECKING:
 ODD_ZERNIKES = ("Z31c", "Z31s", "Z33c", "Z33s")
 SPLINE_ORDER = 5
 OVERSAMPLE = 2
+
+
+def wavelength(voltage: float) -> float:
+    """Relativistic electron wavelength (Angstrom) at ``voltage`` kV."""
+    volts = float(voltage) * 1e3
+    # h / sqrt(2 m e V (1 + e V / (2 m c^2))), in Angstrom
+    return 12.2642598 / np.sqrt(volts * (1.0 + 0.97846918e-6 * volts))
 
 
 def fourier_upsample(image: np.ndarray, factor: int) -> np.ndarray:
@@ -202,6 +215,90 @@ class OpticsCorrection:
             return pos.copy()
         c = self.centre(shape)
         return c + (pos - c) @ np.linalg.inv(self.mag_matrix).T
+
+    # -- CTF -------------------------------------------------------------------
+
+    def search_frame_ctf(
+        self,
+        defocus_u: float,
+        defocus_v: float,
+        astigmatism_angle: float,
+    ) -> dict[str, Any]:
+        """The search frame's CTF as plain (untransformed) torch-ctf parameters.
+
+        The search evaluates the detector-frame CTF at ``A^T k``
+        (:attr:`ctf_transform`); with ``M = A A^T``, ``|A^T k|^2 = k^T M k``.
+
+        * The defocus term ``k^T D k`` becomes ``k^T (A D A^T) k``: a new defocus,
+          astigmatism and angle, exactly (torch-ctf's convention: ``angle`` puts
+          ``defocus_u`` along x, positive towards +y, ``D = du u u^T + dv v v^T``
+          in yx; ``defocus_u >= defocus_v`` is kept, as Leopard-EM needs).
+        * The Cs term ``c (k^T M k)^2`` (``c = pi / 2 Cs lambda^3``) is
+          ``c rho^4 (m + P cos 2t + Q sin 2t)^2`` with ``m = tr M / 2``,
+          ``P = (M_xx - M_yy) / 2``, ``Q = M_xy`` and ``t`` the angle from x: an
+          isotropic Cs ``Cs (m^2 + (P^2 + Q^2) / 2)`` plus torch-ctf's even Zernikes
+          ``Z42c = 2 c m P``, ``Z42s = 2 c m Q``, ``Z44c = c (P^2 - Q^2) / 2`` and
+          ``Z44s = c P Q`` (radians at 1 / Angstrom^4), exactly. Without them, a
+          0.6 % anisotropy of ``M`` would leave ~0.2 rad of Cs phase at Nyquist
+          (1 A / px).
+
+        Without a matrix, the detector parameters come back unchanged and the
+        Zernikes are ``None``.
+
+        Parameters
+        ----------
+        defocus_u, defocus_v : float
+            Detector-frame defocus, Angstrom.
+        astigmatism_angle : float
+            Degrees.
+
+        Returns
+        -------
+        dict
+            ``defocus_u``, ``defocus_v`` (Angstrom), ``astigmatism_angle``
+            (degrees; the one nearest the input's, mod 180),
+            ``spherical_aberration`` (mm) and ``even_zernikes``.
+        """
+        du, dv, angle = float(defocus_u), float(defocus_v), float(astigmatism_angle)
+        if self.mag_matrix is None:
+            return {
+                "defocus_u": du,
+                "defocus_v": dv,
+                "astigmatism_angle": angle,
+                "spherical_aberration": self.spherical_aberration,
+                "even_zernikes": None,
+            }
+        a = self.mag_matrix
+        theta = np.deg2rad(angle)
+        u = np.array([np.sin(theta), np.cos(theta)])  # yx
+        v = np.array([np.cos(theta), -np.sin(theta)])
+        values, vectors = np.linalg.eigh(
+            a @ (du * np.outer(u, u) + dv * np.outer(v, v)) @ a.T
+        )
+        j = int(np.argmax(values)) if du >= dv else int(np.argmin(values))
+        axis = vectors[:, j]
+        out_angle = float(np.rad2deg(np.arctan2(axis[0], axis[1])))
+        out_angle += 180.0 * round((angle - out_angle) / 180.0)
+
+        m_yx = a @ a.T
+        mean = float(np.trace(m_yx)) / 2.0
+        p = float(m_yx[1, 1] - m_yx[0, 0]) / 2.0  # (M_xx - M_yy) / 2
+        q = float(m_yx[0, 1])
+        cs_angstrom = self.spherical_aberration * 1e7
+        c = np.pi / 2.0 * cs_angstrom * wavelength(self.voltage) ** 3
+        return {
+            "defocus_u": float(values[j]),
+            "defocus_v": float(values[1 - j]),
+            "astigmatism_angle": out_angle,
+            "spherical_aberration": self.spherical_aberration
+            * (mean**2 + (p * p + q * q) / 2.0),
+            "even_zernikes": {
+                "Z42c": float(2.0 * c * mean * p),
+                "Z42s": float(2.0 * c * mean * q),
+                "Z44c": float(c * (p * p - q * q) / 2.0),
+                "Z44s": float(c * p * q),
+            },
+        }
 
     # -- images ----------------------------------------------------------------
 

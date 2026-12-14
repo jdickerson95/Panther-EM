@@ -167,3 +167,67 @@ def test_odd_factor_is_a_pure_phase():
 
     f = odd_aberration_factor((64, 64), ODD, pixel_size=PIX)
     torch.testing.assert_close(f.abs(), torch.ones_like(f.abs()), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("matrix", "defocus"),
+    [
+        (A, (6200.0, 5800.0, ANGLE)),
+        (A, (9000.0, 8000.0, 75.0)),
+        (
+            np.array([[0.99814, -0.00291], [-0.00268, 0.99884]]),
+            (12832.0, 11373.0, -17.3),
+        ),
+        (np.array([[1.0, 0.0], [0.0, 1.0]]) * 1.003, (12000.0, 12000.0, 0.0)),
+    ],
+)
+def test_search_frame_ctf_is_the_transformed_ctf(matrix, defocus):
+    """The search frame's CTF without a transform: torch-ctf's at ``A^T k``, exactly."""
+    corr = OpticsCorrection(matrix, None, pixel_size=1.045)
+    du, dv, angle = defocus
+
+    def ctf(u, v, a, cs, transform=None, even=None):
+        return torch_ctf.calculate_ctf_2d(
+            defocus=(u + v) / 2 * 1e-4,
+            astigmatism=(u - v) / 2 * 1e-4,
+            astigmatism_angle=a,
+            voltage=300.0,
+            spherical_aberration=cs,
+            amplitude_contrast=0.07,
+            phase_shift=0.0,
+            pixel_size=1.045,
+            image_shape=(192, 192),
+            rfft=True,
+            fftshift=False,
+            even_zernike_coeffs=even,
+            transform_matrix=transform,
+        )
+
+    reference = ctf(du, dv, angle, 2.7, corr.ctf_transform)
+    s = corr.search_frame_ctf(du, dv, angle)
+    assert s["defocus_u"] >= s["defocus_v"]  # Leopard-EM takes |du - dv| / 2
+    assert abs(s["astigmatism_angle"] - angle) <= 90.0
+    converted = ctf(
+        s["defocus_u"],
+        s["defocus_v"],
+        s["astigmatism_angle"],
+        s["spherical_aberration"],
+        even=s["even_zernikes"],
+    )
+    torch.testing.assert_close(converted, reference, atol=5e-4, rtol=0)
+    if not np.allclose(matrix, np.eye(2)):
+        plain = ctf(du, dv, angle, 2.7)
+        assert float((plain - reference).abs().max()) > 0.1
+
+
+def test_search_frame_ctf_without_matrix_is_the_input():
+    corr = OpticsCorrection(
+        None, {"Z31c": 1.0}, pixel_size=1.0, spherical_aberration=2.7
+    )
+    assert corr.search_frame_ctf(100.0, 90.0, 10.0) == {
+        "defocus_u": 100.0,
+        "defocus_v": 90.0,
+        "astigmatism_angle": 10.0,
+        "spherical_aberration": 2.7,
+        "even_zernikes": None,
+    }

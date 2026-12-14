@@ -12,6 +12,8 @@ here.
 * :func:`pick_particles` keeps one pixel per particle (Leopard-EM's peak finder).
 * :func:`particle_table` and :func:`write_particle_stack` build the
   ``ParticleStackHDF5`` that Leopard-EM's refinement reads.
+* :func:`detector_positions` maps positions of a search-frame stack (or its
+  refinement) back to the micrograph.
 
 Scales: Leopard-EM's refinement scores each pose by ``z = (cc - mu) / sigma``, where
 ``cc`` is its own freshly computed correlation (unit-variance background) and
@@ -36,7 +38,7 @@ the same pose).
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import h5py
 
@@ -81,6 +83,8 @@ EXTRA_COLUMNS = (
     "panther_stage",
     "panther_search_pos_y",
     "panther_search_pos_x",
+    "panther_detector_pos_y_img",
+    "panther_detector_pos_x_img",
 )
 """Panther-EM columns appended to Leopard-EM's (refinement does not keep them)."""
 
@@ -225,6 +229,7 @@ def particle_table(
     optics: dict[str, Any],
     radius: float,
     correction: OpticsCorrection | None = None,
+    frame: Literal["detector", "search"] = "detector",
 ) -> pd.DataFrame:
     """Leopard-EM's particle table of ``result``'s particles (:func:`pick_particles`).
 
@@ -244,9 +249,16 @@ def particle_table(
     radius : float
         Minimum distance between particles, pixels.
     correction : OpticsCorrection, optional
-        The search's micrograph correction (its optics' ``mag_matrix``): positions
-        are mapped from the search frame to the micrograph (rounded);
-        ``panther_search_pos_y`` / ``_x`` keep the search-frame ones.
+        The search's micrograph correction (its optics' ``mag_matrix``).
+        ``panther_detector_pos_y_img`` / ``_x_img`` hold each particle centre on the
+        micrograph (``c + A^-1 (y - c)``, not rounded) and ``panther_search_pos_y``
+        / ``_x`` its search-frame position.
+    frame : {"detector", "search"}
+        The frame of ``pos_y`` / ``pos_x``. ``"detector"`` (default): mapped to the
+        micrograph and rounded, for a refinement of the micrograph itself.
+        ``"search"``: the search-frame pixel, for a refinement of the corrected
+        micrograph (:func:`~.export.table` writes it, with the search's own
+        lattice and its statistic maps read at the very pixel they were measured).
     """
     maps = match_template_maps(result)
     pos_y, pos_x = pick_particles(result, radius)
@@ -266,15 +278,23 @@ def particle_table(
     df = match_template_peaks_to_dataframe(peaks)
     df["panther_search_pos_y"] = pos_y.numpy()
     df["panther_search_pos_x"] = pos_x.numpy()
+    box_h, box_w = result.geometry.template_shape
+    centres = np.c_[pos_y.numpy() + box_h // 2, pos_x.numpy() + box_w // 2]
+    detector = centres.astype(np.float64)
     if correction is not None and correction.mag_matrix is not None:
         # The maps are in the search frame (the micrograph resampled by the mag
-        # matrix): particle centres back to the micrograph. Leopard-EM reads the
-        # statistic maps (correlation mean / variance, slowly varying) at the
-        # micrograph position, up to |A - I| x half the image away.
-        box_h, box_w = result.geometry.template_shape
-        shape = result.geometry.image_shape
-        centres = np.c_[pos_y.numpy() + box_h // 2, pos_x.numpy() + box_w // 2]
-        det = np.rint(correction.to_detector(centres, shape)).astype(np.int64)
+        # matrix): particle centres on the micrograph
+        detector = correction.to_detector(centres, result.geometry.image_shape)
+    df["panther_detector_pos_y_img"] = detector[:, 0]
+    df["panther_detector_pos_x_img"] = detector[:, 1]
+    if frame not in ("detector", "search"):
+        raise ValueError(f"frame must be 'detector' or 'search', got {frame!r}")
+    if frame == "detector" and correction is not None:
+        # Rounded to the micrograph's lattice, which sits off the search lattice by
+        # each particle's fraction (|d| ~ 0.25 px per axis). Leopard-EM then reads
+        # the statistic maps (search frame) at the micrograph position, up to
+        # |A - I| x half the image away.
+        det = np.rint(detector).astype(np.int64)
         df["pos_y"] = det[:, 0] - box_h // 2
         df["pos_x"] = det[:, 1] - box_w // 2
 
@@ -282,7 +302,6 @@ def particle_table(
     df["total_correlations"] = [
         _hypotheses(result, result.n_psi_of_stage[int(s)]) for s in stage
     ]
-    box_h, box_w = result.geometry.template_shape
     group = OpticsGroup(**optics)
     df["pos_y_img"] = df["pos_y"] + box_h // 2
     df["pos_x_img"] = df["pos_x"] + box_w // 2
@@ -316,6 +335,27 @@ def particle_table(
     df["panther_stage"] = stage.numpy()
     df["particle_index"] = range(len(df))
     return df.reindex(columns=[*MATCH_TEMPLATE_DF_COLUMN_ORDER, *EXTRA_COLUMNS])
+
+
+def detector_positions(
+    table: pd.DataFrame,
+    correction: OpticsCorrection | None,
+    image_shape: tuple[int, int],
+    columns: tuple[str, str] = ("refined_pos_y_img", "refined_pos_x_img"),
+) -> np.ndarray:
+    """Particle centres of a search-frame ``table`` on the micrograph, ``(N, 2)`` yx.
+
+    For a stack exported with ``frame: search`` (or Leopard-EM's refinement of it),
+    whose positions are on the corrected micrograph: ``c + A^-1 (y - c)``
+    (:meth:`~panther_em.filters.OpticsCorrection.to_detector`), not rounded.
+    ``columns`` names the centre columns (Leopard-EM's refined centres by default;
+    ``("pos_y_img", "pos_x_img")`` for the exported ones). Without a matrix, the
+    positions come back unchanged.
+    """
+    centres = table[list(columns)].to_numpy(dtype=np.float64)
+    if correction is None:
+        return centres.copy()
+    return correction.to_detector(centres, image_shape)
 
 
 def write_particle_stack(
