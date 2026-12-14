@@ -138,6 +138,11 @@ class RefineSpec(Model):
     defocus_step : float, optional
         Defocus step of the modelled window, A, when coarser than the refine's own.
         Default 40; ``None``: the refine's own step.
+    mates : bool
+        The candidates are exported at every symmetry mate of their pose (export's
+        ``mates``), all refined, and the best kept (the ``mates`` program): model
+        the maximum over the union of the mates' windows. Needs a point-group
+        search; C1 has no other mate. Default ``False``.
     """
 
     config: Path
@@ -149,6 +154,7 @@ class RefineSpec(Model):
     neighbour_rings: int = Field(default=1, ge=0)
     neighbour_psi_steps: int = Field(default=1, ge=0)
     defocus_step: float | None = Field(default=40.0, gt=0.0)
+    mates: bool = False
 
 
 class NullConfig(ProgramConfig):
@@ -637,6 +643,7 @@ def _predict_refined(
         neighbour_psi_steps=refine.neighbour_psi_steps,
         n_candidates=refine.n_candidates,
         n_draws=refine.n_draws,
+        mates=refine.mates,
         **inputs,
     )
 

@@ -5,19 +5,27 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import shutil
 from pathlib import Path
 
+import h5py
 import healpy as hp
 import mrcfile
 import numpy as np
+import pandas as pd
 import pytest
 import roma
 import torch
+from click.testing import CliRunner
 from leopard_em.analysis.empirical_null import distinct_peaks
+from leopard_em.pydantic_models.data_structures.particle_stack import (
+    ParticleStackHDF5,
+)
 from scipy.ndimage import gaussian_filter
 from scipy.spatial import cKDTree
 from torch_so3 import get_symmetry_ranges
 
+from panther_em.cli import main
 from panther_em.coordinates import SpiralPolarTransform
 from panther_em.decomposition import projections
 from panther_em.decomposition.projections import (
@@ -25,7 +33,7 @@ from panther_em.decomposition.projections import (
     project_from_precomputed_dft,
 )
 from panther_em.decomposition.result import DecompositionResult
-from panther_em.managers import calibrate, decompose, null, search
+from panther_em.managers import calibrate, decompose, export, mates, null, search
 from panther_em.managers import symmetry as symmetry_program
 from panther_em.orientations import (
     healpix_ipix,
@@ -34,7 +42,7 @@ from panther_em.orientations import (
     level_rows,
     ring_neighborhoods,
 )
-from panther_em.search import SearchResult
+from panther_em.search import PixelLabel, SearchResult
 from panther_em.search.hypotheses import HypothesisSpace, LocalHypotheses
 from panther_em.search.null_model import _neighbours, _UnitGrid, healpix_nside
 from panther_em.symmetry import (
@@ -43,7 +51,9 @@ from panther_em.symmetry import (
     asymmetric_unit,
     canonical_orientations,
     find_symmetry_frame,
+    mate_orientations,
     pixel_mates,
+    symmetrise_volume,
     symmetry_correlations,
 )
 
@@ -684,3 +694,256 @@ def test_searcher_needs_the_unit(searches):
     )
     with pytest.raises(ValueError, match="asymmetric unit"):
         search.run(cfg)
+
+
+# --------------------------------------------------------------------------- #
+# Symmetry mates: refine every mate of a nearly symmetric template's poses
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("name", GROUPS)
+def test_mate_orientations_are_g_r(name):
+    """Mate j of R is g_j R (the group's matrices in order), mate 0 R itself."""
+    group = PointGroup.parse(name)
+    rot = rotations(16, seed=5)
+    phi, theta, psi = euler(rot)
+    found = mate_orientations(phi, theta, psi, name)
+    assert found.shape == (16, group.order, 3)
+    np.testing.assert_array_equal(found[:, 0], np.stack([phi, theta, psi], -1))
+    got = roma.euler_to_rotmat("ZYZ", torch.from_numpy(found), degrees=True)
+    want = group.matrices()[None] @ rot[:, None]
+    torch.testing.assert_close(got, want, atol=1e-6, rtol=0)  # Euler round trip
+    # every mate of a pose canonicalises to the same orientation in the unit
+    flat = found.reshape(-1, 3)
+    canon = np.stack(canonical_orientations(*flat.T, name), -1).reshape(16, -1, 3)
+    same = as_rot(*canon.reshape(-1, 3).T).reshape(16, group.order, 3, 3)
+    torch.testing.assert_close(same, same[:, :1].expand_as(same), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("name", ["C2", "C4", "D2", "D4", "C3", "D3"])
+def test_symmetrise_volume(name):
+    """The group average is symmetric (exactly for elements that permute the grid)
+    and leaves a symmetric volume as it is."""
+    base = exact_volume("C1", seed=4)  # not symmetric
+    assert min(symmetry_correlations(base, name).values()) < 0.9
+    sym = symmetrise_volume(base, name)
+    assert sym.shape == base.shape and sym.dtype == np.float32
+    exact = name in EXACT
+    assert min(symmetry_correlations(sym, name).values()) > (0.9999 if exact else 0.97)
+    if exact:
+        same = exact_volume(name, seed=4)
+        np.testing.assert_allclose(symmetrise_volume(same, name), same, atol=1e-6)
+        np.testing.assert_allclose(sym, same, atol=1e-6)  # the same group average
+
+
+def _accepted_copy(source: Path, path: Path, top: int = 12) -> Path:
+    """A copy of a search result whose ``top`` highest final-stage z-score pixels are
+    ACCEPTED (the template here is a random symmetric volume: nothing is found)."""
+    shutil.copy(source, path)
+    with h5py.File(path, "a") as f:
+        z = np.asarray(f["zscore"], dtype=np.float64)
+        last = np.asarray(f["last_stage"])
+        z = np.where(last == last.max(), z, -np.inf)
+        label = np.asarray(f["label"])
+        label[np.unravel_index(np.argsort(z, axis=None)[-top:], z.shape)] = int(
+            PixelLabel.ACCEPTED
+        )
+        f["label"][...] = label
+    return path
+
+
+def _mate_stack(searches, tmp_path, mates_on: bool, names=None):
+    module, out, _ = searches
+    names = names or module.NAMES[:1]
+    results = [
+        _accepted_copy(
+            out / "search_d4" / f"{m}_result.h5", tmp_path / f"{m}_result.h5"
+        )
+        for m in names
+    ]
+    tag = "mates" if mates_on else "plain"
+    config = export.ExportConfig(
+        results=results, output=tmp_path / f"{tag}.h5", mates=mates_on
+    )
+    return config, export.run(config).get_dataframe_copy()
+
+
+def test_export_writes_every_mate(searches, tmp_path):
+    """``mates``: each particle once per mate of the decomposition's group, in the
+    group's order, at the same place, defocus and search score, with a shared peak id
+    (unique over the stack)."""
+    module, _, _ = searches
+    group = PointGroup.parse("D4")
+    _, plain = _mate_stack(searches, tmp_path, False, module.NAMES)
+    _, df = _mate_stack(searches, tmp_path, True, module.NAMES)
+    n = len(plain)
+    assert n > 1 and len(df) == group.order * n
+    assert list(df["particle_index"]) == list(range(len(df)))
+    assert df["particle_id"].is_unique
+    np.testing.assert_array_equal(plain["panther_peak_id"], np.arange(n))
+    np.testing.assert_array_equal(plain["panther_mate"], np.zeros(n))
+    np.testing.assert_array_equal(
+        df["panther_peak_id"], np.repeat(plain["panther_peak_id"], group.order)
+    )
+    np.testing.assert_array_equal(df["panther_mate"], np.tile(range(group.order), n))
+    # peak ids run on over the results: each names one micrograph
+    assert df.groupby("panther_peak_id")["micrograph_path"].nunique().max() == 1
+    assert df["micrograph_path"].nunique() == len(module.NAMES)
+    base = plain.loc[np.repeat(np.arange(n), group.order)].reset_index(drop=True)
+    for column in ("pos_y", "pos_x", "relative_defocus", "mip", "scaled_mip"):
+        np.testing.assert_array_equal(df[column], base[column])
+    rot = as_rot(base["phi"], base["theta"], base["psi"])
+    got = as_rot(df["phi"], df["theta"], df["psi"])
+    g = group.matrices()[torch.tensor(df["panther_mate"].to_numpy(copy=True))]
+    torch.testing.assert_close(got, g @ rot, atol=2e-6, rtol=0)  # float32 angles
+    # C1 has no other mate: the stack is the plain one
+    assert (
+        export.search_symmetry(
+            search.SearchConfig.from_yaml(searches[1] / "search_c1.yaml")
+        )
+        == "C1"
+    )
+
+
+def test_reduce_mates_keeps_the_best_mate_then_suppresses():
+    """Per peak the best refined mate; then the lower of two converged peaks goes."""
+    stack = pd.DataFrame(
+        {
+            "particle_index": range(8),
+            "panther_peak_id": [0, 0, 1, 1, 2, 2, 3, 3],
+            "panther_mate": [0, 1] * 4,
+            "panther_label": ["ACCEPTED"] * 8,
+        }
+    )
+    refined = pd.DataFrame(
+        {
+            "particle_index": [7, 6, 5, 4, 3, 2, 1, 0],  # any order
+            "refined_scaled_mip": [6.0, 6.5, 9.0, 8.0, 7.0, 7.5, 8.5, 8.0],
+            "refined_pos_y_img": [300.0, 300, 100, 100, 50, 52, 50, 50],
+            "refined_pos_x_img": [300.0, 300, 100, 100, 50, 50, 50, 50],
+            "micrograph_path": ["a"] * 4 + ["b"] * 4,
+        }
+    )
+    out = mates.reduce_mates(stack, refined, peak_radius=5.0)
+    # peak 0 (mic b): mate 1 8.5 wins; peak 1 (b, 2 px away): mate 0 7.5, suppressed;
+    # peak 2 (mic a): mate 1 9.0; peak 3 (a, far): mate 0 6.5
+    assert list(out["panther_peak_id"]) == [2, 0, 3]
+    assert list(out["panther_mate"]) == [1, 1, 0]
+    assert list(out["refined_scaled_mip"]) == [9.0, 8.5, 6.5]
+    assert list(out["particle_index"]) == [5, 1, 6]
+    assert list(out["panther_n_mates"]) == [2, 2, 2]
+    np.testing.assert_array_equal(
+        out[["panther_mate_0_refined_scaled_mip", "panther_mate_1_refined_scaled_mip"]],
+        [[8.0, 9.0], [8.0, 8.5], [6.5, 6.0]],
+    )
+    # the same peak twice on different micrographs is not suppressed across them
+    assert len(mates.reduce_mates(stack, refined, peak_radius=1e4)) == 2
+    with pytest.raises(ValueError, match="panther_peak_id"):
+        mates.reduce_mates(stack.drop(columns="panther_mate"), refined, 5.0)
+
+
+def test_mates_program(searches, tmp_path):
+    """``panther-em mates`` on the refinement of a mates stack: one row per peak, its
+    best mate, every mate's score, and a report."""
+    module, _, _ = searches
+    config, df = _mate_stack(searches, tmp_path, True, module.NAMES)
+    rng = np.random.default_rng(1)
+    refined = df.drop(columns=[c for c in df.columns if c.startswith("panther_")])
+    refined["refined_scaled_mip"] = df["scaled_mip"] + rng.normal(0, 1, len(df))
+    refined["refined_pos_y_img"] = df["pos_y_img"] + rng.integers(-1, 2, len(df))
+    refined["refined_pos_x_img"] = df["pos_x_img"] + rng.integers(-1, 2, len(df))
+    refined = refined.sample(frac=1.0, random_state=0)  # Leopard-EM's order may differ
+    refined.to_csv(tmp_path / "refined.csv", index=False)
+    program = mates.MatesConfig(
+        stack=config.output,
+        refined=tmp_path / "refined.csv",
+        output=tmp_path / "best.csv",
+        peak_radius=4.0,
+    )
+    program.to_yaml(tmp_path / "mates.yaml")
+    result = CliRunner().invoke(main, ["mates", str(tmp_path / "mates.yaml")])
+    assert result.exit_code == 0, result.output
+    best = pd.read_csv(tmp_path / "best.csv")
+    report = json.loads((tmp_path / "best.json").read_text())
+    stack = ParticleStackHDF5(hdf5_path=str(config.output)).get_dataframe_copy()
+    assert report["peaks"] == stack["panther_peak_id"].nunique()
+    assert report["kept"] == len(best) and sum(
+        report["best_mate_counts"].values()
+    ) == len(best)
+    joined = refined.merge(stack[["particle_index", "panther_peak_id"]])
+    top = joined.groupby("panther_peak_id")["refined_scaled_mip"].max()
+    np.testing.assert_allclose(
+        best["refined_scaled_mip"], top.loc[best["panther_peak_id"]].to_numpy()
+    )
+    assert list(best["refined_scaled_mip"]) == sorted(best["refined_scaled_mip"])[::-1]
+    for mic, sub in best.groupby("micrograph_path"):
+        pos = sub[["refined_pos_y_img", "refined_pos_x_img"]].to_numpy()
+        gaps = np.hypot(*(pos[:, None] - pos[None]).transpose(2, 0, 1))
+        assert gaps[np.triu_indices(len(pos), 1)].min(initial=np.inf) > 4.0, mic
+    scores = best[[f"panther_mate_{j}_refined_scaled_mip" for j in range(8)]]
+    np.testing.assert_allclose(scores.max(axis=1), best["refined_scaled_mip"])
+
+
+def test_refined_null_over_the_mates(searches, tmp_path):
+    """``refine: {mates: true}`` models the best of every mate's refinement: the union
+    of the mates' windows (offset @ g @ R), so its gains and refined null rate are
+    larger than the search mate's alone. Even for an exactly symmetric template:
+    refinement composes its offsets on the left, so each mate's window is the same
+    neighbourhood on a conjugated grid."""
+    _, out, _ = searches
+    refine = tmp_path / "refine.yaml"
+    refine.write_text(
+        json.dumps(
+            {
+                "orientation_refinement_config": {
+                    "enabled": True,
+                    "psi_step_coarse": 10.0,
+                    "psi_step_fine": 5.0,
+                    "theta_step_coarse": 10.0,
+                    "theta_step_fine": 5.0,
+                    "phi_step_coarse": 10.0,
+                    "phi_step_fine": 5.0,
+                },
+                "defocus_refinement_config": {"enabled": False},
+            }
+        )
+    )
+    records = {}
+    for mates_on in (False, True):
+        summary = null.run(
+            null.NullConfig(
+                search=out / "search_d4.yaml",
+                output_dir=tmp_path / f"mates_{mates_on}",
+                mode="analytic",
+                micrographs=["m1"],
+                false_positives=[1.0],
+                analytic=null.AnalyticSpec(
+                    n_mean_samples=200, n_kappa_pairs=8, n_lattice_samples=16
+                ),
+                refine=null.RefineSpec(
+                    config=refine,
+                    candidate_threshold=5.2,  # above the search's gate floor
+                    n_candidates=2,
+                    n_draws=4000,
+                    mates=mates_on,
+                ),
+            )
+        )
+        records[mates_on] = summary["micrographs"]["m1"]
+    one, every = records[False], records[True]
+    d1, d8 = one["analytic_refined"]["details"], every["analytic_refined"]["details"]
+    assert (d1["mates"], d8["mates"]) == (1, 8)
+    assert d8["orientation_offsets"] == d1["orientation_offsets"]
+    g1, g8 = one["analytic_refined"]["gain"], every["analytic_refined"]["gain"]
+    assert g8["scores_per_window"] > 2 * g1["scores_per_window"]  # + search scores
+    s1 = np.asarray(one["analytic_refined"]["gain"]["survival"])
+    s8 = np.asarray(every["analytic_refined"]["gain"]["survival"])
+    assert float(s8.mean()) > float(s1.mean()) + 0.01  # other draws (dense covariances)
+    # so the refined null rate is higher, the search's unchanged
+    r1 = np.asarray(one["analytic_refined"]["rate"])
+    r8 = np.asarray(every["analytic_refined"]["rate"])
+    live = r1 > 1e-12
+    assert float(np.mean(np.log(r8[live] / r1[live]))) > 0.05
+    np.testing.assert_array_equal(
+        one["analytic_refined"]["search_rate"], every["analytic_refined"]["search_rate"]
+    )

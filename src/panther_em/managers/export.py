@@ -31,6 +31,13 @@ maps are in the search frame (:class:`~panther_em.filters.OpticsCorrection`), an
   refinement, and the statistic maps are read up to ``|A - I|`` x half the image
   from where they were measured.
 
+With ``mates`` and a point-group search (``decompose``'s ``symmetry``), each particle
+is written once per symmetry mate of its pose (:func:`~.leopard.with_mates`), with a
+shared ``panther_peak_id`` (unique over the stack) and its ``panther_mate``: the
+search scored one mate of each pose, and refinement around one mate cannot reach
+the others. The ``mates`` program (:mod:`~.mates`) keeps each peak's best refined
+mate; the null's ``refine: {mates: true}`` models that maximum.
+
 Both frames keep each particle's unrounded micrograph centre in
 ``panther_detector_pos_y_img`` / ``_x_img``. ``scaled_mip`` is
 Panther-EM's z-score; ``mip`` and the correlation mean and standard deviation are
@@ -46,6 +53,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
+import h5py
 import mrcfile
 import numpy as np
 import pandas as pd
@@ -92,6 +100,10 @@ class ExportConfig(ProgramConfig):
     micrograph_dir : Path, optional
         Where ``frame: search`` writes the corrected micrographs (``<name>.mrc``).
         Default: ``<output stem>_micrographs`` next to ``output``.
+    mates : bool
+        Write every particle at each symmetry mate of its pose (``|G|`` rows per
+        particle) when the search's decomposition has a point group; see the module
+        docstring. Default ``False``: one row per particle, the search's own pose.
     """
 
     program: ClassVar[str] = "export"
@@ -102,6 +114,7 @@ class ExportConfig(ProgramConfig):
     box_margin: int = Field(default=16, ge=0)
     frame: Literal["search", "detector"] = "search"
     micrograph_dir: Path | None = None
+    mates: bool = False
 
     def search_frame_micrograph(self, name: str) -> Path:
         """The corrected micrograph ``name`` that ``frame: search`` writes."""
@@ -137,12 +150,14 @@ def table(
     *,
     frame: Literal["search", "detector"] = "detector",
     config: ExportConfig | None = None,
+    mates: bool = False,
 ) -> tuple[pd.DataFrame, tuple[int, int]]:
     """The particle table of one result file and its template box.
 
     With ``frame="search"`` and a corrected search, the corrected micrograph is
     written (``config``'s :meth:`~ExportConfig.search_frame_micrograph`) and the
-    table points at it; see the module docstring.
+    table points at it; see the module docstring. With ``mates``, every particle at
+    each symmetry mate of the decomposition's point group.
     """
     search = read_config(path, SearchConfig)
     name = read_attr(path, "micrograph")
@@ -195,21 +210,49 @@ def table(
         correction=correction,
         frame=frame,
     )
+    if mates:
+        rows = leopard.with_mates(rows, search_symmetry(search, decomposition))
     h, w = result.geometry.template_shape
     return rows, (int(h), int(w))
+
+
+def search_symmetry(
+    search: SearchConfig, decomposition: DecomposeConfig | None = None
+) -> str:
+    """The point group the search's decomposition covers (``"C1"`` if none)."""
+    if decomposition is None:
+        decomposition = read_config(search.decomposition, DecomposeConfig)
+    if decomposition is not None:
+        return decomposition.symmetry
+    with h5py.File(search.decomposition, "r") as f:  # the decomposition's own record
+        value = f.attrs.get("symmetry")
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    return "C1" if value is None else str(value)
 
 
 def run(config: ExportConfig) -> ParticleStackHDF5:
     """Write the particle stack; returns it (as read back from the file)."""
     tables, boxes = zip(
         *(
-            table(Path(p), config.peak_radius, frame=config.frame, config=config)
+            table(
+                Path(p),
+                config.peak_radius,
+                frame=config.frame,
+                config=config,
+                mates=config.mates,
+            )
             for p in config.results
         ),
         strict=True,
     )
     if len(set(boxes)) != 1:
         raise ValueError(f"the results come from templates of different boxes {boxes}")
+    offset = 0
+    for rows_of_result in tables:  # peak ids unique over the stack
+        rows_of_result["panther_peak_id"] += offset
+        if not rows_of_result.empty:
+            offset = int(rows_of_result["panther_peak_id"].max()) + 1
     rows = pd.concat(tables, ignore_index=True)
     if rows.empty:
         raise ValueError("the results hold no accepted particle")

@@ -11,7 +11,8 @@ here.
   ``*_path`` columns can point at it.
 * :func:`pick_particles` keeps one pixel per particle (Leopard-EM's peak finder).
 * :func:`particle_table` and :func:`write_particle_stack` build the
-  ``ParticleStackHDF5`` that Leopard-EM's refinement reads.
+  ``ParticleStackHDF5`` that Leopard-EM's refinement reads; with a point group,
+  :func:`with_mates` repeats each particle at every symmetry mate of its pose.
 * :func:`detector_positions` maps positions of a search-frame stack (or its
   refinement) back to the micrograph.
 
@@ -68,6 +69,7 @@ from leopard_em.pydantic_models.results.match_template_result import (
 
 from panther_em._hdf5 import create_dataset
 from panther_em.search import PixelLabel
+from panther_em.symmetry import PointGroup, mate_orientations
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -85,8 +87,13 @@ EXTRA_COLUMNS = (
     "panther_search_pos_x",
     "panther_detector_pos_y_img",
     "panther_detector_pos_x_img",
+    "panther_peak_id",
+    "panther_mate",
 )
-"""Panther-EM columns appended to Leopard-EM's (refinement does not keep them)."""
+"""Panther-EM columns appended to Leopard-EM's (refinement does not keep them).
+
+``panther_peak_id`` numbers the search's peaks; ``panther_mate`` is the symmetry mate
+of the row's pose (0: the search's own, :func:`with_mates`)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -333,8 +340,43 @@ def particle_table(
     df["panther_label"] = [PixelLabel(int(v)).name for v in label]
     df["panther_score"] = result.score[0].detach().cpu()[pos_y, pos_x].numpy()
     df["panther_stage"] = stage.numpy()
+    df["panther_peak_id"] = np.arange(len(df), dtype=np.int64)
+    df["panther_mate"] = np.zeros(len(df), dtype=np.int64)
     df["particle_index"] = range(len(df))
     return df.reindex(columns=[*MATCH_TEMPLATE_DF_COLUMN_ORDER, *EXTRA_COLUMNS])
+
+
+def with_mates(table: pd.DataFrame, symmetry: str | PointGroup | None) -> pd.DataFrame:
+    """``table`` with each particle repeated at every symmetry mate of its pose.
+
+    A search over a point group's asymmetric unit scores one mate of each pose and
+    treats the others as identical. A template that is only nearly symmetric scores
+    them differently, and refinement's local window around one mate cannot reach the
+    others. Refining every row and keeping each peak's best
+    (:func:`~panther_em.managers.mates.reduce_mates`) scores the best mate.
+
+    Rows come peak by peak, ``|G|`` per peak in :meth:`~panther_em.symmetry.
+    PointGroup.matrices` order: ``panther_mate`` ``j`` has the pose ``g_j R``
+    (:func:`~panther_em.symmetry.mate_orientations`; mate 0 is the search's own),
+    the same ``panther_peak_id``, position, defocus and search scores. The table is
+    returned unchanged for C1; ``particle_index`` is renumbered.
+    """
+    group = PointGroup.parse(symmetry)
+    if table.empty or group.is_trivial:
+        return table.copy()
+    angles = mate_orientations(
+        table["phi"].to_numpy(),
+        table["theta"].to_numpy(),
+        table["psi"].to_numpy(),
+        group,
+    )  # (n, |G|, 3)
+    out = table.loc[table.index.repeat(group.order)].reset_index(drop=True)
+    out["panther_mate"] = np.tile(np.arange(group.order, dtype=np.int64), len(table))
+    flat = angles.reshape(-1, 3)
+    for i, name in enumerate(("phi", "theta", "psi")):
+        out[name] = flat[:, i].astype(out[name].dtype)
+    out["particle_index"] = range(len(out))
+    return out
 
 
 def detector_positions(

@@ -57,7 +57,9 @@ __all__ = [
     "asymmetric_unit",
     "canonical_orientations",
     "find_symmetry_frame",
+    "mate_orientations",
     "pixel_mates",
+    "symmetrise_volume",
     "symmetry_correlations",
 ]
 
@@ -299,6 +301,40 @@ def canonical_orientations(
     return out_phi, out_theta, out_psi
 
 
+def mate_orientations(
+    phi_deg: np.ndarray | torch.Tensor,
+    theta_deg: np.ndarray | torch.Tensor,
+    psi_deg: np.ndarray | torch.Tensor,
+    symmetry: str | PointGroup | None,
+) -> np.ndarray:
+    """ZYZ Euler angles of every symmetry mate ``g R`` of each orientation ``R``.
+
+    For an exactly symmetric template every mate projects the same; a template that
+    is only approximately symmetric (an atomic model's non-crystallographic axes, a
+    flexible domain) scores each mate differently, and a search of the asymmetric
+    unit scores only one of them. Mate ``j`` is ``g_j R`` with ``g_j`` the
+    ``j``-th of :meth:`PointGroup.matrices` (``j = 0`` the identity, ``R`` itself).
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(N, |G|, 3)`` float64 ``(phi, theta, psi)``, degrees (roma's ranges); mate
+        0 is the input orientation.
+    """
+    group = PointGroup.parse(symmetry)
+    phi = np.asarray(_numpy(phi_deg), dtype=np.float64).reshape(-1)
+    theta = np.asarray(_numpy(theta_deg), dtype=np.float64).reshape(-1)
+    psi = np.asarray(_numpy(psi_deg), dtype=np.float64).reshape(-1)
+    if not phi.shape == theta.shape == psi.shape:
+        raise ValueError("phi, theta and psi must have the same size")
+    angles = torch.from_numpy(np.stack([phi, theta, psi], -1))
+    rot = roma.euler_to_rotmat("ZYZ", angles, degrees=True)  # (N, 3, 3)
+    mates = group.matrices()[None] @ rot[:, None]  # (N, G, 3, 3): g R
+    out = roma.rotmat_to_euler("ZYZ", mates, degrees=True).numpy()
+    out[:, 0] = np.stack([phi, theta, psi], -1)  # the identity exactly as given
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Is the template symmetric about the convention's axes?
 # --------------------------------------------------------------------------- #
@@ -406,6 +442,36 @@ def symmetry_correlations(
         name: _corr(vol, _rotated(vol, g), mask)
         for name, g in zip(names[1:], group.matrices()[1:], strict=True)
     }
+
+
+def symmetrise_volume(
+    volume: torch.Tensor | np.ndarray,
+    symmetry: str | PointGroup | None,
+    *,
+    device: torch.device | str = "cpu",
+) -> np.ndarray:
+    """The volume averaged over its group: ``mean_g V(g x)``, about the box centre.
+
+    The group acts about the convention's axes, so the volume must already be in its
+    symmetry frame (:func:`find_symmetry_frame`). Elements that map the grid onto
+    itself (every two-fold and four-fold about z, x or y) are exact; others (C3, D3,
+    ...) are resampled trilinearly. Voxels mapped from outside the box read zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(d, d, d)`` float32.
+    """
+    group = PointGroup.parse(symmetry)
+    vol = torch.from_numpy(np.array(volume, dtype=np.float64)).to(device)
+    if vol.dim() != 3 or len(set(vol.shape)) != 1:
+        raise ValueError(f"volume must be cubic, got {tuple(vol.shape)}")
+    identity = torch.eye(3, dtype=torch.float64)
+    total = torch.zeros_like(vol)
+    for g in group.matrices():
+        total += vol if torch.equal(g, identity) else _rotated(vol, g)
+    out: np.ndarray = (total / group.order).cpu().numpy().astype(np.float32)
+    return out
 
 
 def _axis_rotation(axis: np.ndarray, angle: float) -> torch.Tensor:

@@ -853,6 +853,7 @@ def predict_refined_null(
     seed: int = 0,
     device: torch.device | str = "cpu",
     details: dict[str, Any] | None = None,
+    mates: bool = False,
 ) -> RefinedNullPrediction:
     r"""Predict the null peak rate after Leopard-EM refines a search's candidates.
 
@@ -950,6 +951,14 @@ def predict_refined_null(
         Where the projections and draws are computed.
     details : dict, optional
         Extras recorded in the prediction's ``details``.
+    mates : bool
+        Every symmetry mate of each candidate is refined and the best kept (the
+        export's ``mates``, then the ``mates`` program): the window is the union of
+        the mates' windows, ``offset @ g @ R`` for each element ``g`` of
+        ``symmetry`` (``|G|`` times the orientations), its maximum the refined score.
+        The mates' scores are correlated, so the cut rises by less than ``|G|``
+        independent windows would give. No effect for C1. Default ``False``: the
+        search's own mate.
 
     Returns
     -------
@@ -1001,6 +1010,12 @@ def predict_refined_null(
         raise ValueError("the refinement's offsets must include zero")
     offset_rot = roma.euler_to_rotmat("ZYZ", offsets, degrees=True).float()
     n_offsets = int(offsets.shape[0])
+    # the window's orientations: offset @ g @ R, mate-major (mate 0 the identity)
+    mate_rot = group.matrices(torch.float32)
+    if not mates:
+        mate_rot = mate_rot[:1]
+    n_mates = int(mate_rot.shape[0])
+    n_window = n_mates * n_offsets
     box_filters: dict[int, torch.Tensor] = {}
 
     def window_filters(plane: int) -> torch.Tensor:
@@ -1059,22 +1074,23 @@ def predict_refined_null(
             r0 = search_templates.rotations(
                 torch.tensor([orientation]), torch.tensor([psi_index * step])
             )[0]
-            rotations = offset_rot @ r0  # offset @ R, as refine_template composes
+            # offset @ g @ R, as refine_template composes offsets with each mate's pose
+            rotations = (offset_rot[None] @ (mate_rot @ r0)[:, None]).reshape(-1, 3, 3)
             window = torch.cat(
                 [
                     project.box_filtered(
                         rotations[j : j + batch_size], window_filters(plane)
                     )
-                    for j in range(0, n_offsets, batch_size)
+                    for j in range(0, n_window, batch_size)
                 ],
                 dim=1,
-            )  # (n_df, n_offsets, ...): index df * n_offsets + offset
+            )  # (n_df, n_window, ...): index df * n_window + mate * n_offsets + offset
             window = window.reshape(-1, *window.shape[2:])
             norm = torch.sqrt(weighting.inner(window, window))
             window = window / norm[:, None, None] - mean_scaled
             yield RefinementWindow(
                 window=window,
-                centre=zero_df * n_offsets + zero_offset,
+                centre=zero_df * n_window + zero_offset,
                 search=scores[1:],
                 own=scores[0],
             )
@@ -1096,6 +1112,7 @@ def predict_refined_null(
         "planes": n_planes,
         "normalization": "before_ctf" if reference is None else "after_ctf",
         "orientation_offsets": n_offsets,
+        "mates": n_mates,
         "defocus_offsets": df.tolist(),
         "shift_radius": int(shift_radius),
         "condition_radius": int(condition_radius),

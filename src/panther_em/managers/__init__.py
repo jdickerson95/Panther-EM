@@ -10,7 +10,9 @@ In pipeline order:
    (and the cheap errors and rank suggestions);
 4. :mod:`.search` -- micrographs -> one search result each (resumable);
 5. :mod:`.export` -- search results -> a Leopard-EM particle stack (HDF5) for its
-   template refinement (the Leopard-EM interface: :mod:`.leopard`);
+   template refinement (the Leopard-EM interface: :mod:`.leopard`), optionally with
+   every symmetry mate of each pose; :mod:`.mates` keeps each peak's best refined
+   mate;
 6. :mod:`.null` -- a search config -> its null: phase-randomised copies of its
    micrographs searched identically, and/or the analytic prediction, with the
    thresholds for target false positives per micrograph.
@@ -25,6 +27,7 @@ follows back to the optics, the micrograph and the template volume. The
 from panther_em.managers.calibrate import CalibrateConfig
 from panther_em.managers.decompose import DecomposeConfig
 from panther_em.managers.export import ExportConfig
+from panther_em.managers.mates import MatesConfig
 from panther_em.managers.null import NullConfig
 from panther_em.managers.search import SearchConfig
 from panther_em.managers.symmetry import SymmetryConfig
@@ -34,6 +37,7 @@ __all__ = [
     "CalibrateConfig",
     "DecomposeConfig",
     "ExportConfig",
+    "MatesConfig",
     "NullConfig",
     "SearchConfig",
     "SymmetryConfig",
