@@ -4,9 +4,13 @@ A point-group search scores only the asymmetric unit, as if every symmetry mate
 ``g R`` of a pose projected identically. A template that is only nearly symmetric
 (non-crystallographic axes of an atomic model, a domain placed differently in each
 copy) scores the mates differently, and refinement's local window around one mate
-cannot reach the others. So ``export`` with ``mates: true`` writes every particle once
-per mate (:func:`~.leopard.with_mates`), Leopard-EM's refine_template refines every
-row, and this program reduces the refinement to one row per particle:
+cannot reach the others. So ``export`` with ``mates`` sets up every mate's
+refinement (:data:`~panther_em.symmetry.MATE_MODES`): ``pose`` writes every particle
+once per mate at ``g R`` (:func:`~.leopard.with_mates`), refined once (one CSV);
+``template`` writes each particle once and the turned templates, and the stack is
+refined once per template (one CSV per mate, in mate order; refined pose ``R*`` with
+mate ``j``'s template is ``g_j R*`` for the template itself, and its rows are
+reported so). This program reduces the refinements to one row per particle:
 
 1. per ``panther_peak_id``, the mate with the highest refined score;
 2. non-maximum suppression at ``peak_radius`` over the refined positions of each
@@ -18,9 +22,10 @@ maximum over the mates' windows. A stack exported without mates (one mate per pe
 goes through step 2 alone.
 
 Outputs: ``output`` (CSV), the best mate's row of Leopard-EM's refinement for each kept
-peak, plus the stack's ``panther_*`` columns (Leopard-EM does not keep them),
-``panther_n_mates`` and ``panther_mate_<j>_<score>``, every mate's refined score; and
-``<output stem>.json``, the config and the counts.
+peak (poses for the original template), plus the stack's ``panther_*`` columns
+(Leopard-EM does not keep them), ``panther_n_mates`` and
+``panther_mate_<j>_<score>``, every mate's refined score; and ``<output stem>.json``,
+the config and the counts.
 """
 
 from __future__ import annotations
@@ -31,15 +36,19 @@ from typing import ClassVar
 
 import numpy as np
 import pandas as pd
+import roma
+import torch
 from leopard_em.pydantic_models.data_structures.particle_stack import (
     ParticleStackHDF5,
 )
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from panther_em.managers._common import ProgramConfig
+from panther_em.managers._common import ProgramConfig, read_attr
+from panther_em.symmetry import PointGroup
 
 PEAK = "panther_peak_id"
 MATE = "panther_mate"
+POSES = (("phi", "theta", "psi"), ("refined_phi", "refined_theta", "refined_psi"))
 
 
 class MatesConfig(ProgramConfig):
@@ -49,8 +58,10 @@ class MatesConfig(ProgramConfig):
     ----------
     stack : Path
         The particle stack ``export`` wrote (``mates: true`` for every mate).
-    refined : Path
-        Leopard-EM refine_template's output CSV of that stack.
+    refined : list of Path
+        Leopard-EM refine_template's output CSV of that stack: one (``mates: pose``
+        or none), or one per mate in mate order, each refined with that mate's
+        template (``mates: template``; the stack records the mode and templates).
     output : Path
         The reduced table (CSV); a JSON report goes next to it.
     peak_radius : float
@@ -65,11 +76,47 @@ class MatesConfig(ProgramConfig):
     program: ClassVar[str] = "mates"
 
     stack: Path
-    refined: Path
+    refined: list[Path] = Field(min_length=1)
     output: Path
     peak_radius: float = Field(default=10.0, gt=0)
     score: str = "refined_scaled_mip"
     positions: tuple[str, str] = ("refined_pos_y_img", "refined_pos_x_img")
+
+    @field_validator("refined", mode="before")
+    @classmethod
+    def _one_or_more(cls, value: object) -> object:
+        return [value] if isinstance(value, str | Path) else value
+
+
+def turned_refinements(
+    refinements: list[pd.DataFrame], symmetry: str | PointGroup
+) -> pd.DataFrame:
+    """One table of a stack's refinements with each mate's turned template.
+
+    Refinement ``j`` used mate ``j``'s template ``V_g(y) = V(g y)``, so its poses ``R``
+    (the exported and the refined) are ``g R`` for the template itself; they are
+    reported so, and each row gets its ``panther_mate``.
+    """
+    group = PointGroup.parse(symmetry)
+    if len(refinements) != group.order:
+        raise ValueError(
+            f"{group.name} has {group.order} mates; got {len(refinements)} refinements"
+        )
+    out = []
+    for j, (table, g) in enumerate(zip(refinements, group.matrices(), strict=True)):
+        table = table.copy()
+        table[MATE] = j
+        if j:
+            for columns in POSES:
+                if not set(columns) <= set(table.columns):
+                    continue
+                angles = torch.tensor(table[list(columns)].to_numpy(np.float64))
+                rot = roma.euler_to_rotmat("ZYZ", angles, degrees=True)
+                turned = roma.rotmat_to_euler("ZYZ", g @ rot, degrees=True).numpy()
+                for i, name in enumerate(columns):
+                    table[name] = turned[:, i]
+        out.append(table)
+    return pd.concat(out, ignore_index=True)
 
 
 def suppress(positions: np.ndarray, scores: np.ndarray, radius: float) -> np.ndarray:
@@ -104,7 +151,9 @@ def reduce_mates(
         The exported particle stack's table (``particle_index``, ``panther_peak_id``,
         ``panther_mate`` and the other ``panther_*`` columns).
     refined : pandas.DataFrame
-        Leopard-EM's refinement of it (``particle_index`` and ``score``).
+        Leopard-EM's refinement of it (``particle_index`` and ``score``); with a
+        ``panther_mate`` column, the refinements of one stack with each mate's
+        template (:func:`turned_refinements`).
     peak_radius : float
         Suppression radius, pixels, per ``group`` (the micrograph).
     score, positions : str
@@ -125,14 +174,17 @@ def reduce_mates(
             "the stack has no panther_peak_id / panther_mate (export it with this "
             "Panther-EM)"
         )
-    if refined["particle_index"].duplicated().any():
-        raise ValueError("the refinement repeats a particle_index")
-    keep = [c for c in refined.columns if c not in extra]
+    turned = MATE in refined.columns  # one stack, refined with each mate's template
+    key = ["particle_index", MATE] if turned else ["particle_index"]
+    if refined[key].duplicated().any():
+        raise ValueError(f"the refinement repeats a {' / '.join(key)}")
+    from_stack = [c for c in extra if not (turned and c == MATE)]
+    keep = [c for c in refined.columns if c not in from_stack]
     rows = refined[keep].merge(
-        stack[["particle_index", *extra]],
+        stack[["particle_index", *from_stack]],
         on="particle_index",
         how="left",
-        validate="one_to_one",
+        validate="many_to_one" if turned else "one_to_one",
     )
     if rows[PEAK].isna().any():
         raise ValueError("refined particles missing from the stack")
@@ -160,7 +212,18 @@ def reduce_mates(
 def run(config: MatesConfig) -> pd.DataFrame:
     """Write the reduced table and its report; returns the table."""
     stack = ParticleStackHDF5(hdf5_path=str(config.stack)).get_dataframe_copy()
-    refined = pd.read_csv(config.refined)
+    raw = read_attr(config.stack, "mates")
+    record = json.loads(raw) if raw else {"mode": "pose"}
+    tables = [pd.read_csv(p) for p in config.refined]
+    if record["mode"] == "template" and record.get("templates"):
+        refined = turned_refinements(tables, record["symmetry"])
+    elif len(tables) != 1:
+        raise ValueError(
+            f"a stack exported with mates: {record['mode']} has one refinement; got "
+            f"{len(tables)}"
+        )
+    else:
+        refined = tables[0]
     reduced = reduce_mates(
         stack,
         refined,
@@ -177,6 +240,7 @@ def run(config: MatesConfig) -> pd.DataFrame:
     report = {
         "program": config.program,
         "config": json.loads(config.model_dump_json()),
+        "mode": record["mode"],
         "refined_rows": len(refined),
         "peaks": int(stack[PEAK].nunique()),
         "kept": len(reduced),

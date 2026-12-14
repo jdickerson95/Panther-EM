@@ -50,6 +50,7 @@ from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial import cKDTree
 
 __all__ = [
+    "MATE_MODES",
     "MIN_SYMMETRY_CORRELATION",
     "PointGroup",
     "SymmetryFrame",
@@ -57,11 +58,26 @@ __all__ = [
     "asymmetric_unit",
     "canonical_orientations",
     "find_symmetry_frame",
+    "mate_mode",
     "mate_orientations",
     "pixel_mates",
     "symmetrise_volume",
     "symmetry_correlations",
+    "turned_volume",
 ]
+
+MATE_MODES = ("none", "pose", "template")
+"""How every symmetry mate ``g R`` of a pose is refined (:func:`mate_mode`):
+
+* ``"none"``: only the search's own mate, ``R``;
+* ``"pose"``: the template at the pose ``g R``. Refinement's offsets compose on the
+  left, ``Delta g R``, which for a symmetric template is ``R`` refined on the turned
+  grid ``g^-1 Delta g``: the mates also sample a denser grid;
+* ``"template"``: the turned template ``V_g(y) = V(g y)`` (:func:`turned_volume`) at
+  the pose ``R``. Its projection at ``R`` is the template's at ``g R``, and the
+  offsets give ``g Delta R``: for a symmetric template every mate repeats the
+  search mate's refinement, so only the template's asymmetry separates them.
+"""
 
 MIN_SYMMETRY_CORRELATION = 0.9
 """Smallest correlation of a template with each symmetry-rotated copy of itself
@@ -472,6 +488,48 @@ def symmetrise_volume(
         total += vol if torch.equal(g, identity) else _rotated(vol, g)
     out: np.ndarray = (total / group.order).cpu().numpy().astype(np.float32)
     return out
+
+
+def turned_volume(
+    volume: torch.Tensor | np.ndarray,
+    rotation: torch.Tensor | np.ndarray,
+    *,
+    device: torch.device | str = "cpu",
+) -> np.ndarray:
+    """``V_g(y) = V(g y)`` about the box centre, ``g`` a ``(3, 3)`` rotation on xyz.
+
+    Projected at ``R``, ``V_g`` gives the volume's projection at ``g R`` (the
+    ``"template"`` mate mode, :data:`MATE_MODES`). Exact for rotations that permute
+    the grid (two- and four-folds about the axes); trilinear otherwise; voxels mapped
+    from outside the box read zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(d, d, d)`` float32.
+    """
+    vol = torch.from_numpy(np.array(volume, dtype=np.float64)).to(device)
+    if vol.dim() != 3 or len(set(vol.shape)) != 1:
+        raise ValueError(f"volume must be cubic, got {tuple(vol.shape)}")
+    g = torch.as_tensor(np.asarray(rotation), dtype=torch.float64)
+    if torch.equal(g, torch.eye(3, dtype=torch.float64)):
+        return vol.cpu().numpy().astype(np.float32)
+    out: np.ndarray = _rotated(vol, g).cpu().numpy().astype(np.float32)
+    return out
+
+
+def mate_mode(value: str | bool | None) -> str:
+    """A :data:`MATE_MODES` name; ``True`` means ``"pose"``, ``False`` ``"none"``."""
+    if value is None or value is False:
+        return "none"
+    if value is True:
+        return "pose"
+    name = str(value).strip().lower()
+    if name not in MATE_MODES:
+        raise ValueError(
+            f"mates must be one of {MATE_MODES} (or a bool), got {value!r}"
+        )
+    return name
 
 
 def _axis_rotation(axis: np.ndarray, angle: float) -> torch.Tensor:

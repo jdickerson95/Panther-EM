@@ -55,7 +55,7 @@ import torch
 from leopard_em.analysis.analytic_null import refine_window
 from leopard_em.analysis.empirical_null import NullPeaks, distinct_peaks, valid_region
 from leopard_em.utils.phase_randomization import phase_randomize_image
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from scipy.special import ndtri
 
 from panther_em.filters import ctf_planes
@@ -87,7 +87,7 @@ from panther_em.search.null_model import (
     predict_refined_null,
     reference_grid,
 )
-from panther_em.symmetry import PointGroup
+from panther_em.symmetry import PointGroup, mate_mode
 
 if TYPE_CHECKING:
     from leopard_em.analysis.analytic_null import (
@@ -138,11 +138,12 @@ class RefineSpec(Model):
     defocus_step : float, optional
         Defocus step of the modelled window, A, when coarser than the refine's own.
         Default 40; ``None``: the refine's own step.
-    mates : bool
-        The candidates are exported at every symmetry mate of their pose (export's
-        ``mates``), all refined, and the best kept (the ``mates`` program): model
-        the maximum over the union of the mates' windows. Needs a point-group
-        search; C1 has no other mate. Default ``False``.
+    mates : {"none", "pose", "template"}
+        Every symmetry mate of each candidate is refined and the best kept (export's
+        ``mates``, then the ``mates`` program): model the maximum over the union of
+        the mates' windows, ``offset @ g @ R`` (``"pose"``, or ``true``) or
+        ``g @ offset @ R`` (``"template"``, the turned templates at ``R``). Needs a
+        point-group search; C1 has no other mate. Default ``"none"``.
     """
 
     config: Path
@@ -154,7 +155,12 @@ class RefineSpec(Model):
     neighbour_rings: int = Field(default=1, ge=0)
     neighbour_psi_steps: int = Field(default=1, ge=0)
     defocus_step: float | None = Field(default=40.0, gt=0.0)
-    mates: bool = False
+    mates: Literal["none", "pose", "template"] = "none"
+
+    @field_validator("mates", mode="before")
+    @classmethod
+    def _mates(cls, value: object) -> str:
+        return mate_mode(value)  # type: ignore[arg-type]
 
 
 class NullConfig(ProgramConfig):

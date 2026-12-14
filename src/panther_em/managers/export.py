@@ -31,12 +31,25 @@ maps are in the search frame (:class:`~panther_em.filters.OpticsCorrection`), an
   refinement, and the statistic maps are read up to ``|A - I|`` x half the image
   from where they were measured.
 
-With ``mates`` and a point-group search (``decompose``'s ``symmetry``), each particle
-is written once per symmetry mate of its pose (:func:`~.leopard.with_mates`), with a
-shared ``panther_peak_id`` (unique over the stack) and its ``panther_mate``: the
-search scored one mate of each pose, and refinement around one mate cannot reach
-the others. The ``mates`` program (:mod:`~.mates`) keeps each peak's best refined
-mate; the null's ``refine: {mates: true}`` models that maximum.
+With ``mates`` and a point-group search (``decompose``'s ``symmetry``), every
+symmetry mate of each particle's pose is refined: the search scored one mate of each
+pose, and refinement around one mate cannot reach the others. Two ways
+(:data:`~panther_em.symmetry.MATE_MODES`):
+
+* ``pose`` (or ``true``): each particle is written once per mate, at the pose
+  ``g R`` (:func:`~.leopard.with_mates`), with a shared ``panther_peak_id`` (unique
+  over the stack) and its ``panther_mate``; one refinement of the stack.
+* ``template``: one row per particle at the search's pose ``R``, and the turned
+  templates ``V_g(y) = V(g y)`` (:func:`~panther_em.symmetry.turned_volume`) written
+  to ``template_dir`` (``<volume stem>_mate<j>.mrc``; mate 0 is the volume itself).
+  The stack is refined once per template, the ``j``-th with mate ``j``'s. As
+  refinement composes its offsets on the left, a symmetric template's mates then
+  repeat the search mate's refinement exactly; at poses ``g R`` they sample the
+  neighbourhood on turned grids.
+
+The stack records the mode, the group and the templates (attribute
+``panther_em_mates``). The ``mates`` program (:mod:`~.mates`) keeps each peak's best
+refined mate; the null's ``refine: {mates: ...}`` models that maximum.
 
 Both frames keep each particle's unrounded micrograph centre in
 ``panther_detector_pos_y_img`` / ``_x_img``. ``scaled_mip`` is
@@ -50,6 +63,7 @@ output.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -60,7 +74,7 @@ import pandas as pd
 from leopard_em.pydantic_models.data_structures.particle_stack import (
     ParticleStackHDF5,
 )
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from panther_em.managers import leopard
 from panther_em.managers._common import (
@@ -73,6 +87,7 @@ from panther_em.managers._common import (
 from panther_em.managers.decompose import DecomposeConfig
 from panther_em.managers.search import SearchConfig
 from panther_em.search import SearchResult
+from panther_em.symmetry import PointGroup, mate_mode, turned_volume
 
 if TYPE_CHECKING:
     from panther_em.filters import OpticsCorrection
@@ -100,10 +115,15 @@ class ExportConfig(ProgramConfig):
     micrograph_dir : Path, optional
         Where ``frame: search`` writes the corrected micrographs (``<name>.mrc``).
         Default: ``<output stem>_micrographs`` next to ``output``.
-    mates : bool
-        Write every particle at each symmetry mate of its pose (``|G|`` rows per
-        particle) when the search's decomposition has a point group; see the module
-        docstring. Default ``False``: one row per particle, the search's own pose.
+    mates : {"none", "pose", "template"}
+        Refine every symmetry mate of each particle's pose when the search's
+        decomposition has a point group: at the poses ``g R`` (``"pose"``, or
+        ``true``: ``|G|`` rows per particle) or with turned templates at ``R``
+        (``"template"``); see the module docstring. Default ``"none"`` (``false``):
+        the search's own mate.
+    template_dir : Path, optional
+        Where ``mates: template`` writes the turned templates. Default:
+        ``<output stem>_templates`` next to ``output``.
     """
 
     program: ClassVar[str] = "export"
@@ -114,7 +134,20 @@ class ExportConfig(ProgramConfig):
     box_margin: int = Field(default=16, ge=0)
     frame: Literal["search", "detector"] = "search"
     micrograph_dir: Path | None = None
-    mates: bool = False
+    mates: Literal["none", "pose", "template"] = "none"
+    template_dir: Path | None = None
+
+    @field_validator("mates", mode="before")
+    @classmethod
+    def _mates(cls, value: object) -> str:
+        return mate_mode(value)  # type: ignore[arg-type]
+
+    def turned_template(self, volume: Path, mate: int) -> Path:
+        """Mate ``mate``'s turned template that ``mates: template`` writes."""
+        directory = self.template_dir
+        if directory is None:
+            directory = self.output.with_name(f"{self.output.stem}_templates")
+        return Path(directory) / f"{Path(volume).stem}_mate{mate}.mrc"
 
     def search_frame_micrograph(self, name: str) -> Path:
         """The corrected micrograph ``name`` that ``frame: search`` writes."""
@@ -150,14 +183,15 @@ def table(
     *,
     frame: Literal["search", "detector"] = "detector",
     config: ExportConfig | None = None,
-    mates: bool = False,
+    mates: str | bool = "none",
 ) -> tuple[pd.DataFrame, tuple[int, int]]:
     """The particle table of one result file and its template box.
 
     With ``frame="search"`` and a corrected search, the corrected micrograph is
     written (``config``'s :meth:`~ExportConfig.search_frame_micrograph`) and the
-    table points at it; see the module docstring. With ``mates``, every particle at
-    each symmetry mate of the decomposition's point group.
+    table points at it; see the module docstring. With ``mates="pose"``, every
+    particle at each symmetry mate of the decomposition's point group (``"template"``
+    keeps one row per particle: :func:`run` writes the turned templates).
     """
     search = read_config(path, SearchConfig)
     name = read_attr(path, "micrograph")
@@ -210,7 +244,7 @@ def table(
         correction=correction,
         frame=frame,
     )
-    if mates:
+    if mate_mode(mates) == "pose":
         rows = leopard.with_mates(rows, search_symmetry(search, decomposition))
     h, w = result.geometry.template_shape
     return rows, (int(h), int(w))
@@ -257,11 +291,69 @@ def run(config: ExportConfig) -> ParticleStackHDF5:
     if rows.empty:
         raise ValueError("the results hold no accepted particle")
     rows["particle_index"] = range(len(rows))
+    mates = mates_record(config)
 
     def write(path: Path) -> None:
         leopard.write_particle_stack(
             rows, path, template_shape=boxes[0], margin=config.box_margin
         )
 
-    save_output(write, config.output, config)
+    save_output(write, config.output, config, mates=json.dumps(mates))
     return ParticleStackHDF5(hdf5_path=str(config.output))
+
+
+def mates_record(config: ExportConfig) -> dict[str, object]:
+    """The stack's ``panther_em_mates`` record; writes ``mates: template``'s templates.
+
+    ``{"mode", "symmetry", "elements", "templates"}``: the mode, the point group and
+    its element names (mate ``j`` is the ``j``-th of
+    :meth:`~panther_em.symmetry.PointGroup.matrices`) and, for ``"template"``, the
+    template each mate is refined with (mate 0 the volume itself).
+    """
+    searches = [read_config(Path(p), SearchConfig) for p in config.results]
+    if any(s is None for s in searches):
+        raise ValueError("the results were not written by the search program")
+    symmetries = {search_symmetry(s) for s in searches if s is not None}
+    if len(symmetries) != 1:
+        raise ValueError(f"the results come from different point groups {symmetries}")
+    group = PointGroup.parse(symmetries.pop())
+    record: dict[str, object] = {
+        "mode": config.mates,
+        "symmetry": group.name,
+        "elements": group.element_names(),
+        "templates": None,
+    }
+    if config.mates != "template" or group.is_trivial:
+        return record
+    volumes = set()
+    for s in searches:
+        assert s is not None
+        decomposition = read_config(s.decomposition, DecomposeConfig)
+        if decomposition is None:
+            raise ValueError(
+                f"'{s.decomposition}' records no template volume to turn (mates: "
+                "template)"
+            )
+        volumes.add(Path(decomposition.volume))
+    if len(volumes) != 1:
+        raise ValueError(f"the results come from different templates {volumes}")
+    volume = volumes.pop()
+    data, voxel = read_volume_and_voxel(volume)
+    templates = [str(volume)]
+    for j, g in enumerate(group.matrices()[1:], start=1):
+        path = config.turned_template(volume, j)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f".{path.stem}.partial{path.suffix}")
+        with mrcfile.new(str(partial), overwrite=True) as mrc:
+            mrc.set_data(turned_volume(data, g.numpy()))
+            mrc.voxel_size = voxel
+        partial.replace(path)
+        templates.append(str(path))
+    record["templates"] = templates
+    return record
+
+
+def read_volume_and_voxel(path: Path) -> tuple[np.ndarray, float]:
+    """A template volume (float32) and its voxel size, A."""
+    with mrcfile.open(str(path), permissive=True) as mrc:
+        return np.asarray(mrc.data, dtype=np.float32), float(mrc.voxel_size.x)

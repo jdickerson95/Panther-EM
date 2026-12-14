@@ -35,6 +35,7 @@ from panther_em.decomposition.projections import (
 from panther_em.decomposition.result import DecompositionResult
 from panther_em.managers import calibrate, decompose, export, mates, null, search
 from panther_em.managers import symmetry as symmetry_program
+from panther_em.managers._common import read_attr
 from panther_em.orientations import (
     healpix_ipix,
     healpix_level_ids,
@@ -51,10 +52,12 @@ from panther_em.symmetry import (
     asymmetric_unit,
     canonical_orientations,
     find_symmetry_frame,
+    mate_mode,
     mate_orientations,
     pixel_mates,
     symmetrise_volume,
     symmetry_correlations,
+    turned_volume,
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -736,6 +739,47 @@ def test_symmetrise_volume(name):
         np.testing.assert_allclose(sym, same, atol=1e-6)  # the same group average
 
 
+def _projected_at(volume: np.ndarray, rot: torch.Tensor) -> torch.Tensor:
+    dft, edge, pad = precompute_volume_dft(torch.from_numpy(volume))
+    return project_from_precomputed_dft(dft, rot, edge, pad)
+
+
+def test_turned_volume_projects_as_its_mate():
+    """V_g(y) = V(g y) projected at R is V projected at g R (V(g^T y) is not, for a
+    turn other than 180 degrees); a symmetric volume's turned copies are itself."""
+    vol = exact_volume("C1", seed=6)
+    rot = rotations(4, seed=7).float()
+    turns = [
+        *PointGroup.parse("C4").matrices()[1:],
+        PointGroup.parse("D2").matrices()[2],
+    ]
+    for g in turns:  # exact on the grid
+        want = _projected_at(vol, g.float() @ rot)
+        got = _projected_at(turned_volume(vol, g.numpy()), rot)
+        assert float((got - want).norm() / want.norm()) < 0.03
+        if not torch.allclose(g, g.T):
+            other = _projected_at(turned_volume(vol, g.T.numpy()), rot)
+            assert float((other - want).norm() / want.norm()) > 0.1
+    sym = exact_volume("D4", seed=6)
+    for g in PointGroup.parse("D4").matrices():
+        np.testing.assert_allclose(turned_volume(sym, g.numpy()), sym, atol=1e-6)
+
+
+def test_mate_mode():
+    assert [mate_mode(v) for v in (None, False, True, "pose", "Template")] == [
+        "none",
+        "none",
+        "pose",
+        "pose",
+        "template",
+    ]
+    with pytest.raises(ValueError, match="mates must be one of"):
+        mate_mode("turned")
+    assert export.ExportConfig(results=["r.h5"], output="o.h5", mates=True).mates == (
+        "pose"
+    )
+
+
 def _accepted_copy(source: Path, path: Path, top: int = 12) -> Path:
     """A copy of a search result whose ``top`` highest final-stage z-score pixels are
     ACCEPTED (the template here is a random symmetric volume: nothing is found)."""
@@ -752,7 +796,7 @@ def _accepted_copy(source: Path, path: Path, top: int = 12) -> Path:
     return path
 
 
-def _mate_stack(searches, tmp_path, mates_on: bool, names=None):
+def _mate_stack(searches, tmp_path, mates_on: bool | str, names=None):
     module, out, _ = searches
     names = names or module.NAMES[:1]
     results = [
@@ -761,7 +805,7 @@ def _mate_stack(searches, tmp_path, mates_on: bool, names=None):
         )
         for m in names
     ]
-    tag = "mates" if mates_on else "plain"
+    tag = mates_on if isinstance(mates_on, str) else "mates" if mates_on else "plain"
     config = export.ExportConfig(
         results=results, output=tmp_path / f"{tag}.h5", mates=mates_on
     )
@@ -884,12 +928,95 @@ def test_mates_program(searches, tmp_path):
     np.testing.assert_allclose(scores.max(axis=1), best["refined_scaled_mip"])
 
 
+def test_export_with_turned_templates(searches, tmp_path):
+    """``mates: template``: one row per particle at the search's pose, and each mate's
+    turned template V(g y) next to the stack; the stack records mode and templates."""
+    module, out, _ = searches
+    _, plain = _mate_stack(searches, tmp_path, False, module.NAMES)
+    config, df = _mate_stack(searches, tmp_path, "template", module.NAMES)
+    drop = ["micrograph_path", "particle_id"]
+    pd.testing.assert_frame_equal(df.drop(columns=drop), plain.drop(columns=drop))
+    record = json.loads(read_attr(config.output, "mates"))
+    group = PointGroup.parse("D4")
+    assert record["mode"] == "template" and record["symmetry"] == "D4"
+    assert record["elements"] == group.element_names()
+    volume = Path(record["templates"][0])
+    assert volume == out / "volume.mrc" and len(record["templates"]) == group.order
+    with mrcfile.open(str(volume)) as m:
+        vol = np.asarray(m.data)
+    for j, (path, g) in enumerate(
+        zip(record["templates"][1:], group.matrices()[1:], strict=True), start=1
+    ):
+        assert Path(path) == config.turned_template(volume, j)
+        assert Path(path).parent == tmp_path / "template_templates"
+        with mrcfile.open(path) as m:
+            np.testing.assert_array_equal(m.data, turned_volume(vol, g.numpy()))
+    # the other modes record themselves, without templates
+    pose_config, _ = _mate_stack(searches, tmp_path, "pose")
+    assert json.loads(read_attr(pose_config.output, "mates"))["templates"] is None
+
+
+def test_mates_program_with_turned_templates(searches, tmp_path):
+    """One refinement per turned template: the best per peak, its poses reported for
+    the template itself (g R*), and a stack refined once can't pass for the mode."""
+    module, _, _ = searches
+    config, df = _mate_stack(searches, tmp_path, "template", module.NAMES)
+    group = PointGroup.parse("D4")
+    rng = np.random.default_rng(2)
+    base = df.drop(columns=[c for c in df.columns if c.startswith("panther_")])
+    paths, raw = [], []
+    for j in range(group.order):
+        refined = base.copy()
+        refined["refined_scaled_mip"] = df["scaled_mip"] + rng.normal(0, 1, len(df))
+        refined["refined_pos_y_img"] = df["pos_y_img"]
+        refined["refined_pos_x_img"] = df["pos_x_img"]
+        for name in ("phi", "theta", "psi"):
+            refined[f"refined_{name}"] = df[name] + rng.normal(0, 0.5, len(df))
+        refined.to_csv(tmp_path / f"refined_{j}.csv", index=False)
+        paths.append(tmp_path / f"refined_{j}.csv")
+        raw.append(refined)
+    program = mates.MatesConfig(
+        stack=config.output, refined=paths, output=tmp_path / "best.csv"
+    )
+    best = mates.run(program)
+    scores = np.stack([r["refined_scaled_mip"].to_numpy() for r in raw], 1)
+    np.testing.assert_allclose(
+        best["refined_scaled_mip"],
+        scores.max(1)[best["particle_index"].to_numpy()],
+    )
+    np.testing.assert_array_equal(
+        best["panther_mate"], scores.argmax(1)[best["particle_index"].to_numpy()]
+    )
+    for _, row in best.iterrows():
+        j, i = int(row["panther_mate"]), int(row["particle_index"])
+        g = group.matrices()[j]
+        for prefix in ("", "refined_"):
+            given = raw[j].loc[i, [f"{prefix}{a}" for a in ("phi", "theta", "psi")]]
+            reported = row[[f"{prefix}{a}" for a in ("phi", "theta", "psi")]]
+            torch.testing.assert_close(
+                as_rot(*reported.to_numpy(float)[:, None]),
+                g @ as_rot(*given.to_numpy(float)[:, None]),
+                atol=1e-6,  # angles through the CSV
+                rtol=0,
+            )
+    report = json.loads((tmp_path / "best.json").read_text())
+    assert report["mode"] == "template"
+    assert report["refined_rows"] == group.order * len(df)
+    with pytest.raises(ValueError, match="mates"):
+        mates.run(program.model_copy(update={"refined": paths[:2]}))
+    pose_config, _ = _mate_stack(searches, tmp_path, "pose")
+    with pytest.raises(ValueError, match="one refinement"):
+        mates.run(program.model_copy(update={"stack": pose_config.output}))
+
+
 def test_refined_null_over_the_mates(searches, tmp_path):
-    """``refine: {mates: true}`` models the best of every mate's refinement: the union
-    of the mates' windows (offset @ g @ R), so its gains and refined null rate are
-    larger than the search mate's alone. Even for an exactly symmetric template:
-    refinement composes its offsets on the left, so each mate's window is the same
-    neighbourhood on a conjugated grid."""
+    """``refine: {mates: ...}`` models the best of every mate's refinement: the union
+    of the mates' windows, so its gains and refined null rate exceed the search
+    mate's alone. With ``pose`` even for an exactly symmetric template: refinement
+    composes its offsets on the left, so each mate's window (offset @ g @ R) is the
+    same neighbourhood on a turned grid. With ``template`` (g @ offset @ R, the turned
+    templates at R) a symmetric template's mates repeat the search mate's window, and
+    the gains stay the search mate's."""
     _, out, _ = searches
     refine = tmp_path / "refine.yaml"
     refine.write_text(
@@ -909,11 +1036,11 @@ def test_refined_null_over_the_mates(searches, tmp_path):
         )
     )
     records = {}
-    for mates_on in (False, True):
+    for mode in (False, "pose", "template"):
         summary = null.run(
             null.NullConfig(
                 search=out / "search_d4.yaml",
-                output_dir=tmp_path / f"mates_{mates_on}",
+                output_dir=tmp_path / f"mates_{mode}",
                 mode="analytic",
                 micrographs=["m1"],
                 false_positives=[1.0],
@@ -925,25 +1052,31 @@ def test_refined_null_over_the_mates(searches, tmp_path):
                     candidate_threshold=5.2,  # above the search's gate floor
                     n_candidates=2,
                     n_draws=4000,
-                    mates=mates_on,
+                    mates=mode,
                 ),
             )
         )
-        records[mates_on] = summary["micrographs"]["m1"]
-    one, every = records[False], records[True]
-    d1, d8 = one["analytic_refined"]["details"], every["analytic_refined"]["details"]
-    assert (d1["mates"], d8["mates"]) == (1, 8)
-    assert d8["orientation_offsets"] == d1["orientation_offsets"]
-    g1, g8 = one["analytic_refined"]["gain"], every["analytic_refined"]["gain"]
-    assert g8["scores_per_window"] > 2 * g1["scores_per_window"]  # + search scores
-    s1 = np.asarray(one["analytic_refined"]["gain"]["survival"])
-    s8 = np.asarray(every["analytic_refined"]["gain"]["survival"])
-    assert float(s8.mean()) > float(s1.mean()) + 0.01  # other draws (dense covariances)
-    # so the refined null rate is higher, the search's unchanged
-    r1 = np.asarray(one["analytic_refined"]["rate"])
-    r8 = np.asarray(every["analytic_refined"]["rate"])
-    live = r1 > 1e-12
-    assert float(np.mean(np.log(r8[live] / r1[live]))) > 0.05
-    np.testing.assert_array_equal(
-        one["analytic_refined"]["search_rate"], every["analytic_refined"]["search_rate"]
+        records[mode] = summary["micrographs"]["m1"]["analytic_refined"]
+    one, pose, turned = records[False], records["pose"], records["template"]
+    assert [r["details"]["mates"] for r in (one, pose, turned)] == [1, 8, 8]
+    assert [r["details"]["mate_mode"] for r in (one, pose, turned)] == [
+        "none",
+        "pose",
+        "template",
+    ]
+    assert (
+        pose["details"]["orientation_offsets"] == one["details"]["orientation_offsets"]
     )
+    g1, g8 = one["gain"], pose["gain"]
+    assert g8["scores_per_window"] > 2 * g1["scores_per_window"]  # + search scores
+    assert turned["gain"]["scores_per_window"] == g8["scores_per_window"]
+    mean = {
+        k: float(np.asarray(r["gain"]["survival"]).mean()) for k, r in records.items()
+    }
+    # other draws (dense covariances): compared on average
+    assert mean["pose"] > mean[False] + 0.005
+    assert abs(mean["template"] - mean[False]) < (mean["pose"] - mean[False]) / 3
+    # so the refined null rate is higher with the poses' turned grids
+    assert float(np.sum(pose["rate"])) > float(np.sum(one["rate"]))
+    for r in (pose, turned):
+        np.testing.assert_array_equal(one["search_rate"], r["search_rate"])

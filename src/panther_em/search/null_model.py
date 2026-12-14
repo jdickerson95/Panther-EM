@@ -92,7 +92,12 @@ from panther_em.decomposition.projections import (
 )
 from panther_em.filters.curves import curve_to_grid
 from panther_em.orientations import healpix_ipix, level_rows
-from panther_em.symmetry import PointGroup, asymmetric_unit, canonical_orientations
+from panther_em.symmetry import (
+    PointGroup,
+    asymmetric_unit,
+    canonical_orientations,
+    mate_mode,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -853,7 +858,7 @@ def predict_refined_null(
     seed: int = 0,
     device: torch.device | str = "cpu",
     details: dict[str, Any] | None = None,
-    mates: bool = False,
+    mates: str | bool = "none",
 ) -> RefinedNullPrediction:
     r"""Predict the null peak rate after Leopard-EM refines a search's candidates.
 
@@ -951,14 +956,18 @@ def predict_refined_null(
         Where the projections and draws are computed.
     details : dict, optional
         Extras recorded in the prediction's ``details``.
-    mates : bool
+    mates : {"none", "pose", "template"}
         Every symmetry mate of each candidate is refined and the best kept (the
         export's ``mates``, then the ``mates`` program): the window is the union of
-        the mates' windows, ``offset @ g @ R`` for each element ``g`` of
-        ``symmetry`` (``|G|`` times the orientations), its maximum the refined score.
-        The mates' scores are correlated, so the cut rises by less than ``|G|``
-        independent windows would give. No effect for C1. Default ``False``: the
-        search's own mate.
+        the mates' windows for each element ``g`` of ``symmetry`` (``|G|`` times the
+        orientations), its maximum the refined score. ``"pose"`` (or ``True``):
+        refinement at the poses ``g R``, offsets ``offset @ g @ R``; ``"template"``:
+        the turned templates at ``R``, ``g @ offset @ R`` (the turned template's
+        projection at ``offset @ R``). The mates' scores are correlated, so the cut
+        rises by less than ``|G|`` independent windows would give; with a symmetric
+        template ``"template"``'s mates repeat the search mate's window, while
+        ``"pose"``'s sample it on turned grids. No effect for C1. Default
+        ``"none"``: the search's own mate.
 
     Returns
     -------
@@ -1010,9 +1019,11 @@ def predict_refined_null(
         raise ValueError("the refinement's offsets must include zero")
     offset_rot = roma.euler_to_rotmat("ZYZ", offsets, degrees=True).float()
     n_offsets = int(offsets.shape[0])
-    # the window's orientations: offset @ g @ R, mate-major (mate 0 the identity)
+    # the window's orientations, mate-major (mate 0 the identity): offset @ g @ R
+    # (pose) or g @ offset @ R (template)
+    mode = mate_mode(mates)
     mate_rot = group.matrices(torch.float32)
-    if not mates:
+    if mode == "none":
         mate_rot = mate_rot[:1]
     n_mates = int(mate_rot.shape[0])
     n_window = n_mates * n_offsets
@@ -1074,8 +1085,15 @@ def predict_refined_null(
             r0 = search_templates.rotations(
                 torch.tensor([orientation]), torch.tensor([psi_index * step])
             )[0]
-            # offset @ g @ R, as refine_template composes offsets with each mate's pose
-            rotations = (offset_rot[None] @ (mate_rot @ r0)[:, None]).reshape(-1, 3, 3)
+            # as refine_template composes its offsets with each mate's pose / template
+            if mode == "template":
+                rotations = (mate_rot[:, None] @ (offset_rot @ r0)[None]).reshape(
+                    -1, 3, 3
+                )
+            else:
+                rotations = (offset_rot[None] @ (mate_rot @ r0)[:, None]).reshape(
+                    -1, 3, 3
+                )
             window = torch.cat(
                 [
                     project.box_filtered(
@@ -1113,6 +1131,7 @@ def predict_refined_null(
         "normalization": "before_ctf" if reference is None else "after_ctf",
         "orientation_offsets": n_offsets,
         "mates": n_mates,
+        "mate_mode": mode,
         "defocus_offsets": df.tolist(),
         "shift_radius": int(shift_radius),
         "condition_radius": int(condition_radius),
