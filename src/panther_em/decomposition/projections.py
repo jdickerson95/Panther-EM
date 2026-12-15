@@ -29,11 +29,12 @@ import roma
 import torch
 import torch.nn.functional as F
 import tqdm
-from torch_fourier_slice.slice_extraction import extract_central_slices_rfft_3d
+from torch_fourier_slice import extract_central_slices_rfft_3d
 from torch_fourier_slice.volume_utils import (
     compute_cube_face_averages,
     separable_sinc2_correction,
 )
+from torch_grid_utils import image_shape_from_dft_shape
 
 from panther_em.coordinates.transform_base import CoordinateTransform
 from panther_em.coordinates.warp_config import WarpConfig
@@ -55,7 +56,8 @@ def precompute_volume_dft(
     Returns
     -------
     dft : torch.Tensor
-        The fftshifted 3D RFFT of the sinc^2-corrected, padded volume.
+        The 3D RFFT of the sinc^2-corrected, padded volume with its center moved to
+        the origin, DC at the array origin (torch-fourier-slice 0.7's layout).
     edge_value_scaled : float
         `edge_value * d`, the constant to add back to projections after IFFT, where
         `edge_value` is the cube-face average of the volume subtracted before padding.
@@ -78,10 +80,10 @@ def precompute_volume_dft(
     sinc2 = separable_sinc2_correction(volume.shape[-3:], device=volume.device)
     volume = volume / sinc2
 
-    # Center-to-origin shift, then 3D RFFT
-    dft = torch.fft.fftshift(volume, dim=(-3, -2, -1))
+    # Center-to-origin shift (the center is at index d // 2), then 3D RFFT, DC at the
+    # array origin as torch-fourier-slice 0.7 takes it
+    dft = torch.fft.ifftshift(volume, dim=(-3, -2, -1))
     dft = torch.fft.rfftn(dft, dim=(-3, -2, -1))
-    dft = torch.fft.fftshift(dft, dim=(-3, -2))  # shift so DC is at center
 
     edge_value_scaled = edge_value * d
 
@@ -101,7 +103,7 @@ def project_from_precomputed_dft(
     Parameters
     ----------
     dft : torch.Tensor
-        Precomputed fftshifted 3D RFFT from `precompute_volume_dft`.
+        Precomputed 3D RFFT (DC at the origin) from `precompute_volume_dft`.
     rotation_matrices : torch.Tensor
         `(..., 3, 3)` rotation matrices for slice extraction.
     edge_value_scaled : float
@@ -118,17 +120,22 @@ def project_from_precomputed_dft(
     projections : torch.Tensor
         `(..., d, d)` real-space projections.
     """
+    stack_shape = tuple(rotation_matrices.shape[:-2])
     projections: torch.Tensor = extract_central_slices_rfft_3d(
-        volume_rfft=dft,
-        rotation_matrices=rotation_matrices,
+        dft,
+        rotation_matrices.reshape(-1, 3, 3),
         fftfreq_max=fftfreq_max,
         zyx_matrices=zyx_matrices,
     )
+    projections = projections.reshape(*stack_shape, *projections.shape[-2:])
 
-    # Transform back to real space
-    projections = torch.fft.ifftshift(projections, dim=(-2,))
-    projections = torch.fft.irfftn(projections, dim=(-2, -1))
-    projections = torch.fft.ifftshift(projections, dim=(-2, -1))
+    # Transform back to real space, origin back to the center at index d // 2. The
+    # volume is cubic, so the real-space width is the height of the slices.
+    shape = image_shape_from_dft_shape(
+        projections.shape[-2:], rfft=True, assume_square=True
+    )
+    projections = torch.fft.irfftn(projections, s=shape, dim=(-2, -1))
+    projections = torch.fft.fftshift(projections, dim=(-2, -1))
 
     # Unpad
     if pad_width > 0:
@@ -180,7 +187,7 @@ def apply_fourier_filters(
     else:
         projections_fft = torch.fft.rfft2(projections)
         projections_fft = projections_fft[None, ...] * fourier_filters[:, None, :, :]
-        filtered = torch.fft.irfft2(projections_fft)
+        filtered = torch.fft.irfft2(projections_fft, s=projections.shape[-2:])
     return filtered
 
 
@@ -202,7 +209,7 @@ def process_batch(
     Parameters
     ----------
     dft : torch.Tensor
-        Precomputed fftshifted 3D RFFT from `precompute_volume_dft`.
+        Precomputed 3D RFFT (DC at the origin) from `precompute_volume_dft`.
     edge_value_scaled : float
         Constant to add back after IFFT (edge_value * d), from `precompute_volume_dft`.
     pad_width : int

@@ -34,7 +34,8 @@ def test_ctf_planes_match_torch_ctf_in_micrometers():
         rfft=True,
         fftshift=False,
     )
-    torch.testing.assert_close(planes, reference.float())
+    # Panther keeps torch-ctf's pre-0.7 sign (filters/ctf.py); 0.7 flipped it
+    torch.testing.assert_close(planes, -reference.float())
     one = ctf_planes((32, 48), torch.tensor(15000.0), pixel_size=1.2)
     assert one.shape == (1, 32, 25)
 
@@ -69,7 +70,8 @@ def test_ctf_planes_match_leopard_em(defocus_u, defocus_v, angle):
         astigmatism_angle=angle,
         phase_shift=10.0,
     )
-    torch.testing.assert_close(planes, reference.float())
+    # Panther keeps torch-ctf's pre-0.7 sign (filters/ctf.py); 0.7 flipped it
+    torch.testing.assert_close(planes, -reference.float())
 
 
 def test_negative_astigmatism_is_the_rotated_positive_one():
